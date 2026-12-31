@@ -1,0 +1,113 @@
+namespace captions.app
+
+fn started() -> App {
+    let a = App { status: .Ready }
+    let words: Vec<captions.transcript.Word> = []
+    for w in "Please stand with me. Thank you pastor.".split(" ") {
+        let t = words.len().to_i64() * 300
+        words.push(captions.transcript.Word { text: w.clone(), t0: t, t1: t + 250 })
+    }
+    a.heard(.Heard { from: 0, words: move words, keep_open: 0, done: true })
+    a.heard(.Turns { from: 0, turns: [captions.transcript.Turn { speaker: 1, t0: 0, t1: 1180 }, captions.transcript.Turn { speaker: 2, t0: 1190, t1: 4000 }] })
+    a
+}
+
+fn press(mut a: App, move m: Msg) { let c: ui.Cmds<Msg> = ui.Cmds.new(); a.on(move m, mut c); let _ = c.pop() }
+
+test "start listens to the chosen microphone, and stop stops" {
+    let a = App { status: .Ready, devices: ["Built-in", "Sound desk"], settings: captions.settings.Settings { device: "Sound desk" } }
+    press(mut a, .StartStop)
+    assert a.status == .Listening && a.orders.len() == 1
+    assert a.orders[0] is .Listen { source: 0, device: 1 }
+    press(mut a, .StartStop)
+    assert a.orders[1] is .StopListening
+    a.heard(.Stopped { message: "" })
+    assert a.status == .Ready
+    // A microphone that is no longer plugged in falls back to the usual one.
+    a.devices = []
+    press(mut a, .StartStop)
+    assert a.orders[2] is .Listen { source: 0, device: -1 }
+}
+
+test "a speaker is named from the sheet, everywhere or for one paragraph" {
+    let a = started()
+    assert a.session.transcript.people() == ["Speaker 1", "Speaker 2"]
+    press(mut a, .Name { speaker: 2, paragraph: 1 })
+    press(mut a, .NameTyped { text: "Anna" })
+    press(mut a, .NameSave)
+    assert !a.naming.open && a.session.transcript.people() == ["Speaker 1", "Anna"]
+    press(mut a, .Name { speaker: 1, paragraph: 0 })
+    press(mut a, .NameTyped { text: "Grace" })
+    press(mut a, .NameOnlyHere)
+    press(mut a, .NameSave)
+    assert a.session.transcript.people() == ["Grace", "Anna"] && a.session.transcript.given_name(1) == ""
+}
+
+test "silence is explained, and the message goes when sound arrives" {
+    let a = started()
+    a.heard(.Silent)
+    assert a.trouble.contains("microphone")
+    a.heard(.Level { level: 0.0 })
+    assert !a.trouble.is_empty()
+    a.heard(.Level { level: 0.1 })
+    assert a.trouble.is_empty()
+}
+
+test "clearing forgets the words and the names" {
+    let a = started()
+    press(mut a, .Name { speaker: 2, paragraph: 1 })
+    press(mut a, .NameTyped { text: "Anna" })
+    press(mut a, .NameSave)
+    press(mut a, .Clear)
+    assert a.session.transcript.is_empty() && a.session.transcript.people().is_empty()
+    assert a.session.transcript.given_name(2) == ""
+}
+
+test "only the recent part of a long service is drawn, until the user asks for all of it" {
+    let a = App { status: .Listening }
+    for i in 0..230i64 {
+        a.heard(.Heard { from: i * 9000, words: [captions.transcript.Word { text: "Amen.", t0: i * 9000, t1: i * 9000 + 300 }], keep_open: i * 9000, done: true })
+    }
+    assert a.session.transcript.paragraphs.len() == 230 && a.first == 160
+    press(mut a, .FromBeginning)
+    assert a.first == 0 && !a.follow
+    a.heard(.Heard { from: 9000000, words: [captions.transcript.Word { text: "Amen.", t0: 9000000, t1: 9000300 }], keep_open: 9000000, done: true })
+    assert a.first == 0
+    press(mut a, .Follow)
+    assert a.first == 160
+}
+
+test "sharing is paused, cleared and set up from its sheet" {
+    let a = started()
+    press(mut a, .Share { on: true })
+    assert a.orders[a.orders.len() - 1] is .Share { on: true } && a.share.wide
+    press(mut a, .ShareHere)
+    assert a.orders[a.orders.len() - 1] is .Share { on: true } && !a.share.wide
+    a.share.begin(a.session)
+    press(mut a, .SharePause)
+    assert a.share.paused
+    press(mut a, .SharePause)
+    assert !a.share.paused
+    press(mut a, .RelayAsk)
+    assert a.coding
+    press(mut a, .RelayTyped { text: "captions.example.org" })
+    press(mut a, .RelaySave)
+    assert a.relay_wrong && a.coding && a.share.relay.at.is_empty()
+    // Leaving the page forgets what was typed.
+    press(mut a, .RelayAsk)
+    assert !a.coding && !a.relay_wrong && a.relay_typed.is_empty()
+    press(mut a, .RelayAsk)
+    press(mut a, .RelayTyped { text: "https://captions.example.org#abcdefghijkl" })
+    press(mut a, .RelaySave)
+    assert !a.coding && !a.relay_wrong && a.relay_typed.is_empty() && a.share.relay.at == "https://captions.example.org"
+    assert a.orders[a.orders.len() - 1] is .SaveRelay
+}
+
+test "a missing language or translation is explained in words people know" {
+    let a = started()
+    a.heard(.NoSpeech { language: .Norwegian })
+    assert a.trouble.starts_with("Norwegian speech is not installed") && a.settings.spoken is .English
+    a.settings.shown = .Norwegian
+    a.translated(captions.translator.Done { job: captions.transcript.Job { t0: 0, source: "", from: .English, to: .Norwegian }, text: "", problem: .NoTranslator })
+    assert a.trouble.contains("på engelsk")
+}

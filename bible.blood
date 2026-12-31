@@ -1,0 +1,544 @@
+/// Offline Bibles and the index that recognises a verse from a few spoken words.
+///
+/// Every translation is indexed together, so a preacher reading the NKJV is still recognised
+/// through the KJV and modern wording around it, whichever translation is on display.
+namespace captions.bible
+
+pub const BOOKS: [str; 66] = [
+    "Genesis", "Exodus", "Leviticus", "Numbers", "Deuteronomy", "Joshua", "Judges", "Ruth",
+    "1 Samuel", "2 Samuel", "1 Kings", "2 Kings", "1 Chronicles", "2 Chronicles", "Ezra", "Nehemiah",
+    "Esther", "Job", "Psalm", "Proverbs", "Ecclesiastes", "Song of Solomon", "Isaiah", "Jeremiah",
+    "Lamentations", "Ezekiel", "Daniel", "Hosea", "Joel", "Amos", "Obadiah", "Jonah", "Micah", "Nahum",
+    "Habakkuk", "Zephaniah", "Haggai", "Zechariah", "Malachi", "Matthew", "Mark", "Luke", "John", "Acts",
+    "Romans", "1 Corinthians", "2 Corinthians", "Galatians", "Ephesians", "Philippians", "Colossians",
+    "1 Thessalonians", "2 Thessalonians", "1 Timothy", "2 Timothy", "Titus", "Philemon", "Hebrews",
+    "James", "1 Peter", "2 Peter", "1 John", "2 John", "3 John", "Jude", "Revelation",
+]
+
+/// A place in the Bible. `book` counts from 0.
+@derive(Copy, Eq, Show)
+pub struct Ref {
+    pub book: u64
+    pub chapter: u64
+    pub verse: u64
+}
+
+@derive(Copy)
+struct Chapter {
+    book: u64
+    chapter: u64
+    first: u64
+    count: u64
+}
+
+@derive(Copy)
+struct Span {
+    at: u64
+    len: u64
+}
+
+/// What a book is called, and what stands between chapter and verse: "John 3:16", "Johannes 3,16".
+pub fn book_name(book: u64, lang: captions.language.Language) -> str {
+    if lang is .Norwegian { captions.norwegian.BOOKS[book].clone() } else { BOOKS[book].clone() }
+}
+/// What a translation is called on a button.
+pub fn title(name: str) -> str { match name { "NB1930" => "1930", "BIBEL2011" => "2011", "BIBEL1978" => "1978", "BIBEL1985" => "1985", _ => name.clone() } }
+
+pub fn colon(lang: captions.language.Language) -> str { if lang is .Norwegian { "," } else { ":" } }
+
+pub struct Translation {
+    pub name: str
+    text: str
+    verses: Vec<Span> = []
+}
+
+pub struct Bible {
+    pub lang: captions.language.Language = captions.language.Language.English
+    pub translations: Vec<Translation> = []
+    /// One entry per verse of the first translation loaded, whose numbering the others follow.
+    refs: Vec<Ref> = []
+    chapters: Vec<Chapter> = []
+    vocab: Map<str, u64> = Map.new()
+    /// How many verses hold each vocabulary word.
+    seen: Vec<u64> = []
+    /// Verse words of each translation as vocabulary ids; `word_at[t][v]..word_at[t][v + 1]`.
+    ids: Vec<Vec<u32>> = []
+    word_at: Vec<Vec<u32>> = []
+    /// Sorted `trigram << 16 | verse` keys.
+    grams: Vec<u64> = []
+}
+
+/// A stretch of speech recognised as Scripture.
+@derive(Copy, Eq, Show)
+pub struct Match {
+    /// First and last verse, as indexes into the Bible.
+    pub first: u64
+    pub last: u64
+    /// Token range of the speech that matched.
+    pub from: u64
+    pub to: u64
+    pub translation: u64
+    pub words: u64
+    pub score: f32
+}
+
+const UNKNOWN: u32 = 4294967295
+
+pub fn Ref.label(r: Ref, lang: captions.language.Language = .English) -> str { "${book_name(r.book, lang)} ${r.chapter}${colon(lang)}${r.verse}" }
+
+pub fn Bible.is_empty(b: Bible) -> bool { b.refs.is_empty() }
+pub fn Bible.len(b: Bible) -> u64 { b.refs.len() }
+pub fn Bible.ref_at(b: Bible, verse: u64) -> Ref { b.refs[verse] }
+
+priv fn find_chapter(b: Bible, book: u64, chapter: u64) -> Option<Chapter> {
+    let lo: u64 = 0
+    let hi = b.chapters.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let c = b.chapters[mid]
+        if c.book == book && c.chapter == chapter { return .Some(c) }
+        if c.book < book || (c.book == book && c.chapter < chapter) { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn Bible.verses_in(b: Bible, book: u64, chapter: u64) -> u64 {
+    match find_chapter(b, book, chapter) { .Some(c) => c.count, .None => 0 }
+}
+
+pub fn Bible.index_of(b: Bible, r: Ref) -> Option<u64> {
+    let .Some(c) = find_chapter(b, r.book, r.chapter) else { return .None }
+    if r.verse == 0 || r.verse > c.count { return .None }
+    .Some(c.first + r.verse - 1)
+}
+
+/// The verses from `more` before `first` to `more` after `last`, staying in their chapters.
+pub fn Bible.around(b: Bible, first: u64, last: u64, more: u64) -> (u64, u64) {
+    let (lo, hi) = (first, last)
+    while lo > 0 && first - lo < more && b.refs[lo - 1].chapter == b.refs[first].chapter && b.refs[lo - 1].book == b.refs[first].book { lo -= 1 }
+    while hi + 1 < b.refs.len() && hi - last < more && b.refs[hi + 1].chapter == b.refs[last].chapter && b.refs[hi + 1].book == b.refs[last].book { hi += 1 }
+    (lo, hi)
+}
+
+/// The verse as printed, without the KJV's paragraph signs and [supplied word] brackets. Empty
+/// when this translation leaves the verse out.
+pub fn Bible.verse_text(b: Bible, translation: u64, verse: u64) -> str {
+    let t = b.translations[translation]
+    let s = t.verses[verse]
+    let raw: view str = t.text[s.at..s.at + s.len]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == 91 || c == 93 { i += 1 }
+        else if c == 194 && i + 1 < raw.len() && raw.byte(i + 1) == 182 { i += 2 }
+        else { out.push_byte(c); i += 1 }
+    }
+    let s = out.to_str() ?? ""
+    s.trim()
+}
+
+/// Reads one "GEN 1:1 In the beginning..." line. Books are numbered in the order they appear.
+priv fn parse_line(text: str, at: u64, end: u64) -> Option<(u64, u64, u64)> {
+    let i = at
+    while i < end && text.byte(i) != 32 { i += 1 }
+    i += 1
+    let chapter: u64 = 0
+    while i < end && captions.words.is_digit(text.byte(i)) { chapter = chapter * 10 + (text.byte(i) - 48).to_u64(); i += 1 }
+    if i >= end || text.byte(i) != 58 { return .None }
+    i += 1
+    let verse: u64 = 0
+    while i < end && captions.words.is_digit(text.byte(i)) { verse = verse * 10 + (text.byte(i) - 48).to_u64(); i += 1 }
+    if chapter == 0 || verse == 0 || chapter > 200 || verse > 200 { return .None }
+    .Some((chapter, verse, if i < end { i + 1 } else { end }))
+}
+
+/// Adds a translation in the one-verse-per-line format ("GEN 1:1 In the beginning ...").
+/// Returns false, changing nothing, when the text is not a complete 66-book Bible.
+pub fn Bible.add(mut b: Bible, name: str, move text: str) -> bool {
+    let first = b.refs.is_empty()
+    let refs: Vec<Ref> = []
+    let spans: Vec<Span> = []
+    let book: u64 = 0
+    let code = ""
+    let at: u64 = 0
+    // A UTF-8 byte order mark, if any.
+    if text.len() > 2 && text.byte(0) == 239 { at = 3 }
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let stop = if end > at && text.byte(end - 1) == 13 { end - 1 } else { end }
+        if parse_line(text, at, stop) is .Some(p) {
+            let (chapter, verse, from) = p
+            let sp = text.find_from(" ", at) ?? at
+            if refs.is_empty() || !(text[at..sp] == code) {
+                if !refs.is_empty() { book += 1 }
+                code = text[at..sp].clone()
+            }
+            if book >= 66 { return false }
+            refs.push(Ref { book, chapter, verse })
+            spans.push(Span { at: from, len: stop - std.num.min(from, stop) })
+        }
+        at = end + 1
+    }
+    if book != 65 || refs.len() < 20000 || refs.len() > 65535 { return false }
+    if first {
+        for i in 0..refs.len() {
+            let r = refs[i]
+            let n = b.chapters.len()
+            if n > 0 && b.chapters[n - 1].book == r.book && b.chapters[n - 1].chapter == r.chapter {
+                b.chapters[n - 1].count += 1
+            } else {
+                b.chapters.push(Chapter { book: r.book, chapter: r.chapter, first: i, count: 1 })
+            }
+        }
+        b.refs = move refs
+        b.translations.push(Translation { name: name.clone(), text: move text, verses: move spans })
+    } else {
+        let verses: Vec<Span> = Vec.filled(b.refs.len(), Span { at: 0, len: 0 })
+        for i in 0..refs.len() {
+            if b.index_of(refs[i]) is .Some(v) { verses[v] = spans[i] }
+        }
+        b.translations.push(Translation { name: name.clone(), text: move text, verses: move verses })
+    }
+    index_words(mut b)
+    true
+}
+
+/// Tokenises the newest translation into vocabulary ids.
+priv fn index_words(mut b: Bible) {
+    let t = b.translations.len() - 1
+    let ids: Vec<u32> = []
+    let word_at: Vec<u32> = []
+    let last: Vec<u64> = []
+    for v in 0..b.refs.len() {
+        word_at.push(ids.len().to_u32())
+        let s = b.translations[t].verses[v]
+        let words = captions.words.tokens(b.translations[t].text[s.at..s.at + s.len], b.lang)
+        for w in words {
+            let id = match b.vocab.lookup(w.norm) {
+                .Some(x) => x
+                .None => {
+                    let x = b.vocab.len()
+                    b.vocab.insert(w.norm.clone(), x)
+                    b.seen.push(0)
+                    x
+                }
+            }
+            while last.len() <= id { last.push(std.u64.MAX) }
+            // Counted once per verse, from the first translation that has the word.
+            if last[id] != v { b.seen[id] += 1; last[id] = v }
+            ids.push(id.to_u32())
+        }
+    }
+    word_at.push(ids.len().to_u32())
+    b.ids.push(move ids)
+    b.word_at.push(move word_at)
+}
+
+/// Three word ids as 48 bits. The combined vocabulary stays far below 65,536 forms.
+priv fn gram(a: u32, c: u32, d: u32) -> u64 { a.to_u64() * 4294967296 + c.to_u64() * 65536 + d.to_u64() }
+
+/// Builds the phrase index. Call once, after the last `add`.
+pub fn Bible.finish(mut b: Bible) {
+    let grams: Vec<u64> = []
+    for t in 0..b.ids.len() {
+        for v in 0..b.refs.len() {
+            let from = b.word_at[t][v].to_u64()
+            let to = b.word_at[t][v + 1].to_u64()
+            let i = from
+            while i + 2 < to {
+                grams.push(gram(b.ids[t][i], b.ids[t][i + 1], b.ids[t][i + 2]) * 65536 + v)
+                i += 1
+            }
+        }
+    }
+    grams.sort()
+    grams.dedup()
+    b.grams = move grams
+}
+
+/// Speech as vocabulary ids; words no Bible uses become `UNKNOWN`.
+pub fn Bible.encode(b: Bible, words: [captions.words.Token]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(words.len())
+    for w in words { out.push(match b.vocab.lookup(w.norm) { .Some(x) => x.to_u32(), .None => UNKNOWN }) }
+    out
+}
+
+pub fn Bible.is_word(_b: Bible, id: u32) -> bool { id != UNKNOWN }
+
+/// Whether any loaded Bible has `a` followed by `c`, before a third word.
+pub fn Bible.has_pair(b: Bible, a: u32, c: u32) -> bool {
+    if a == UNKNOWN || c == UNKNOWN { return false }
+    let key = gram(a, c, 0) * 65536
+    let i = lower_bound(b.grams, key)
+    i < b.grams.len() && b.grams[i] / 4294967296 == key / 4294967296
+}
+
+/// Whether any loaded Bible uses this word.
+pub fn Bible.knows(b: Bible, norm: str) -> bool { b.vocab.contains(norm) }
+
+/// How telling a word is: about 1 for "the", about 10 for a word used in one verse.
+priv fn weight(b: Bible, id: u32) -> f32 {
+    if id == UNKNOWN { return 0.0 }
+    let n = b.refs.len().to_f32()
+    let w = std.f32.ln(n / (1.0 + b.seen[id.to_u64()].to_f32()))
+    if w < 0.3 { 0.3 } else { w }
+}
+
+priv fn lower_bound(xs: Vec<u64>, key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@derive(Copy)
+struct Vote {
+    verse: u64
+    score: f32
+}
+
+/// The best local alignment of the speech with one verse. It ends on speech word `since` or later.
+@derive(Copy)
+struct Fit {
+    score: f32 = 0.0
+    from: u64 = 0
+    to: u64 = 0
+    words: u64 = 0
+    verse_from: u64 = 0
+    verse_to: u64 = 0
+}
+
+@derive(Copy)
+struct Cell {
+    score: f32 = 0.0
+    from: u64 = 0
+    vfrom: u64 = 0
+    words: u64 = 0
+}
+
+priv fn align(b: Bible, speech: Vec<u32>, weights: Vec<f32>, t: u64, verse: u64, since: u64 = 0) -> Fit {
+    let v0 = b.word_at[t][verse].to_u64()
+    let m = b.word_at[t][verse + 1].to_u64() - v0
+    let prev: Vec<Cell> = Vec.filled(m + 1, Cell {})
+    let row: Vec<Cell> = Vec.filled(m + 1, Cell {})
+    let best = Fit {}
+    for i in 0..speech.len() {
+        row[0] = Cell {}
+        for j in 0..m {
+            let hit = speech[i] != UNKNOWN && speech[i] == b.ids[t][v0 + j]
+            let d = prev[j]
+            let c = if hit {
+                Cell {
+                    score: d.score + weights[i] + 0.6
+                    from: if d.words == 0 { i } else { d.from }
+                    vfrom: if d.words == 0 { j } else { d.vfrom }
+                    words: d.words + 1
+                }
+            } else {
+                Cell { score: d.score - 2.4, ..d }
+            }
+            // A word the speaker added, or one they left out.
+            if prev[j + 1].score - 1.8 > c.score { c = Cell { score: prev[j + 1].score - 1.8, ..prev[j + 1] } }
+            if row[j].score - 1.5 > c.score { c = Cell { score: row[j].score - 1.5, ..row[j] } }
+            if c.score <= 0.0 { c = Cell {} }
+            row[j + 1] = c
+            if hit && i >= since && c.score > best.score {
+                best = Fit { score: c.score, from: c.from, to: i + 1, words: c.words, verse_from: c.vfrom, verse_to: j + 1 }
+            }
+        }
+        std.mem.swap(mut prev, mut row)
+    }
+    best
+}
+
+/// The best passage for the last words of speech, and the score of its closest rival elsewhere.
+pub fn scores(b: Bible, speech: Vec<u32>, near: Option<(u64, u64)>) -> (Match, f32) {
+    let none = Match { first: 0, last: 0, from: 0, to: 0, translation: 0, words: 0, score: 0.0 }
+    if b.grams.is_empty() || speech.len() < 4 { return (none, 0.0) }
+    let votes: Vec<Vote> = []
+    let i: u64 = 0
+    while i + 2 < speech.len() {
+        let (x, y, z) = (speech[i], speech[i + 1], speech[i + 2])
+        i += 1
+        if x == UNKNOWN || y == UNKNOWN || z == UNKNOWN { continue }
+        let key = gram(x, y, z) * 65536
+        let lo = lower_bound(b.grams, key)
+        let hi = lo
+        while hi < b.grams.len() && b.grams[hi] < key + 65536 && hi - lo <= 60 { hi += 1 }
+        if hi == lo || hi - lo > 60 { continue }
+        let w = 1.0 / (hi - lo).to_f32() + 0.05
+        for k in lo..hi {
+            let verse = b.grams[k] - key
+            match votes.find_index({ v => v.verse == verse }) {
+                .Some(ix) => votes[ix].score += w
+                .None => votes.push(Vote { verse, score: w })
+            }
+        }
+    }
+    if votes.is_empty() { return (none, 0.0) }
+    for v in mut votes { if is_near(near, v.verse) { v.score += 0.6 } }
+    votes.sort_by({ (p: Vote, q: Vote) -> Ordering => if p.score > q.score { .Less } else if p.score < q.score { .Greater } else { p.verse.cmp(q.verse) } })
+
+    let weights: Vec<f32> = Vec.with_capacity(speech.len())
+    for id in speech { weights.push(weight(b, id)) }
+    let best = none
+    let second: f32 = 0.0
+    for k in 0..std.num.min(votes.len(), 10) {
+        let verse = votes[k].verse
+        let fit = Fit {}
+        let ft: u64 = 0
+        for t in 0..b.ids.len() {
+            let f = align(b, speech, weights, t, verse)
+            if f.score > fit.score { fit = f; ft = t }
+        }
+        if fit.words == 0 { continue }
+        let score = fit.score + if is_near(near, verse) { 6.0 } else { 0.0 }
+        if score > best.score {
+            // The next verse of the same passage is no rival.
+            if best.words > 0 && !adjacent(best.first, verse) { second = best.score }
+            best = Match { first: verse, last: verse, from: fit.from, to: fit.to, translation: ft, words: fit.words, score }
+        } else if !adjacent(best.first, verse) && score > second {
+            second = score
+        }
+    }
+    (best, second)
+}
+
+/// Finds the passage being read in the last words of speech. `near` is the first and last verse of
+/// where the reader is thought to be, if anywhere: a passage in there needs less evidence.
+pub fn Bible.find(b: Bible, speech: Vec<u32>, near: Option<(u64, u64)>) -> Option<Match> {
+    let (best, second) = scores(b, speech, near)
+    let spoken = best.to - best.from
+    if best.words < 5 || best.words * 10 < spoken * 6 { return .None }
+    // Measured on random verses and on ordinary talk (`recall_tests.blood`): chatter stays near
+    // 11 with a rival close behind, while real quotes pull away from every other verse.
+    if is_near(near, best.first) {
+        if best.score < 15.0 || best.score - second < 2.0 { return .None }
+    } else {
+        if best.score - second < 5.0 { return .None }
+        if best.score < 16.0 && (best.score < 12.0 || best.words * 100 < spoken * 85) { return .None }
+    }
+    .Some(best)
+}
+
+/// The verse of `lo..=hi` that the very last words of speech are in, for following a reader from
+/// verse to verse. Going on to the next verse needs the least to go by; turning back, skipping or
+/// starting again after other talk (`reading` false) needs more.
+pub fn Bible.follow(b: Bible, speech: Vec<u32>, now: u64, lo: u64, hi: u64, reading: bool) -> Option<u64> {
+    let n = speech.len()
+    if n < 3 || b.is_empty() { return .None }
+    let weights: Vec<f32> = speech.map({ id => weight(b, id) })
+    let (at, best, second): (u64, Fit, f32) = (now, Fit {}, 0.0)
+    for verse in lo..=std.num.min(hi, b.len() - 1) {
+        let fit = Fit {}
+        for t in 0..b.ids.len() {
+            let f = align(b, speech, weights, t, verse, n - 2)
+            if f.score > fit.score { fit = f }
+        }
+        if fit.score > best.score { second = best.score; best = fit; at = verse }
+        else if fit.score > second { second = fit.score }
+    }
+    let close = at == now || at == now + 1
+    let need: f32 = (if close { 6.0 } else { 9.0 }) + (if reading { 0.0 } else { 5.0 })
+    if best.words < (if close && reading { 3u64 } else { 4 }) || best.words * 10 < (best.to - best.from) * 6 { return .None }
+    // Verses that begin alike, such as "Blessed are the", wait for the word that tells them apart.
+    if best.score < need || best.score - second < 1.5 { return .None }
+    .Some(at)
+}
+
+priv fn is_near(near: Option<(u64, u64)>, v: u64) -> bool {
+    match near { .Some(n) => v >= n.0 && v <= n.1, .None => false }
+}
+
+priv fn adjacent(a: u64, c: u64) -> bool { a + 1 == c || c + 1 == a || a == c }
+
+/// Words of a recognised passage that were heard differently: pairs of speech token and the
+/// verse's own word, for places where exactly one word stands against one other.
+pub fn Bible.differences(b: Bible, speech: Vec<u32>, m: Match) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let t = m.translation
+    let f = align(b, speech, speech.map({ id => weight(b, id) }), t, m.first)
+    let v0 = b.word_at[t][m.first].to_u64()
+    // The match starts and ends on words heard right. A misheard one may lie just outside it.
+    let lead = std.num.min(f.from, f.verse_from)
+    let trail = std.num.min(speech.len() - f.to, b.word_at[t][m.first + 1].to_u64() - v0 - f.verse_to)
+    f.from -= lead
+    f.verse_from -= lead
+    f.to += trail
+    f.verse_to += trail
+    let n = f.to - f.from
+    let k = f.verse_to - f.verse_from
+    if n == 0 || k == 0 { return out }
+    // Edit distance over the matched stretch, then walked back from its end.
+    let cost: Vec<u64> = Vec.filled((n + 1) * (k + 1), 0)
+    for i in 0..=n {
+        for j in 0..=k {
+            let at = i * (k + 1) + j
+            if i == 0 || j == 0 { cost[at] = i + j; continue }
+            let same = speech[f.from + i - 1] == b.ids[t][v0 + f.verse_from + j - 1]
+            let d = cost[at - k - 2] + if same { 0 } else { 1 }
+            cost[at] = std.num.min(d, std.num.min(cost[at - k - 1], cost[at - 1]) + 1)
+        }
+    }
+    let s = b.translations[t].verses[m.first]
+    let text: view str = b.translations[t].text[s.at..s.at + s.len]
+    let printed = captions.words.tokens(text, b.lang)
+    let i = n
+    let j = k
+    while i > 0 && j > 0 {
+        let at = i * (k + 1) + j
+        let same = speech[f.from + i - 1] == b.ids[t][v0 + f.verse_from + j - 1]
+        if same && cost[at] == cost[at - k - 2] { i -= 1; j -= 1 }
+        else if cost[at] == cost[at - k - 2] + 1 {
+            let w = printed[f.verse_from + j - 1]
+            out.push((f.from + i - 1, text[w.start..w.end].clone()))
+            i -= 1
+            j -= 1
+        }
+        else if cost[at] == cost[at - k - 1] + 1 { i -= 1 }
+        else { j -= 1 }
+    }
+    out
+}
+
+/// Whether any translation of this verse (or the next) uses the word.
+pub fn Bible.verse_uses(b: Bible, verse: u64, norm: str) -> bool {
+    let .Some(id) = b.vocab.lookup(norm) else { return false }
+    for t in 0..b.ids.len() {
+        let from = b.word_at[t][verse].to_u64()
+        let to = b.word_at[t][std.num.min(verse + 2, b.refs.len())].to_u64()
+        for i in from..to { if b.ids[t][i].to_u64() == id { return true } }
+    }
+    false
+}
+
+/// Names of people and places: words the Bibles print only with a capital, away from the start
+/// of a sentence.
+pub fn Bible.names(b: Bible) -> Vec<str> {
+    let names: Map<str, bool> = Map.new()
+    let common: Set<str> = Set.new()
+    for t in b.translations {
+        for s in t.verses {
+            let text: view str = t.text[s.at..s.at + s.len]
+            for w in captions.words.tokens(text, b.lang) {
+                let c = text.byte(w.start)
+                if c >= 97 && c <= 122 { let _ = common.insert(captions.words.plain(text[w.start..w.end], b.lang)); continue }
+                if w.end - w.start < 5 || w.start < 2 || c < 65 || c > 90 { continue }
+                let before = text.byte(w.start - 2)
+                if captions.words.is_letter(before) || before == 44 {
+                    names.insert(text[w.start..w.end].clone(), true)
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for n in names.keys_view() {
+        let p = captions.words.plain(n, b.lang)
+        if p.len() == n.len() && !common.contains(p) && !(n.byte(1) < 97) { out.push(n.clone()) }
+    }
+    out
+}

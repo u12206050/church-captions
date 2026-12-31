@@ -1,0 +1,32 @@
+Package {
+    name: "captions"
+    version: "0.1.0"
+    entry: "captions.main.main"
+    toolchain: "0.0.28"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: .Some {
+        value: Ffi {
+            symbols: ["cc_*", "captions_phone_run", "JNI_OnLoad"]
+            // The phones use these too (see CC_PHONE in native/cc_native.h).
+            common: Link {
+                c_sources: ["native/engine.c", "native/audio.c", "native/paths.c", "native/translate.c", "native/phone.c", "native/phone_jni.c"]
+                include_dirs: ["native", "native/vendor"]
+                c_flags: ["-std=gnu23", "-O2"]
+            }
+            macos: Link {
+                c_sources: ["native/tap_mac.m", "native/share_mac.m", "native/share_local.c"]
+                c_flags: ["-fobjc-arc"]
+                frameworks: ["CoreAudio", "AudioToolbox", "Foundation"]
+            }
+            windows: Link {
+                c_sources: ["native/share_win.c", "native/share_local.c"]
+                libs: ["ole32", "user32", "advapi32", "shell32", "winhttp", "ws2_32"]
+                ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+            }
+        }
+    }
+}

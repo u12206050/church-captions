@@ -1,0 +1,275 @@
+/// What people read on their own phones, and the messages that keep their pages up to date.
+/// `assets/viewer.html` is the page, and `relay/text.js` follows the same messages.
+///
+/// A message is JSON with only what changed: `p` paragraphs, `n` how many there are, `v` the Bible
+/// passage, `s` the state, `l` the language, `b` the page's address on the church Wi-Fi. With `all` it starts afresh.
+namespace captions.share
+
+@derive(std.Json)
+struct Line { n: str, text: str, read: bool, now: bool }
+
+@derive(std.Json)
+struct Passage { label: str, lines: Vec<Line> }
+
+/// A paragraph that changed. Its first `k` letters are as before, and `t` comes after them. The
+/// page counts letters in UTF-16 units.
+@derive(std.Json)
+struct Piece { i: u64, w: str, h: bool, k: u64, t: str }
+
+/// A paragraph as readers have it.
+struct Para {
+    rev: u64
+    who: str
+    /// Somebody else spoke before this.
+    head: bool
+    text: str
+}
+
+/// Speech from `from` up to `to` that readers do not get.
+@derive(Copy)
+struct Gap { from: i64, to: i64 }
+
+/// The online relay: its address, and the key that lets this app write there.
+pub struct Relay { pub at: str = "", pub key: str = "" }
+
+/// How the link to the relay is doing. `Replaced`: another computer now shares with the same link.
+/// `Refused`: the relay does not know the key.
+@derive(Copy, Eq, Show)
+pub enum Online { Off, Connecting, Up, Lost, Replaced, Refused }
+
+pub struct Share {
+    pub on: bool = false
+    pub paused: bool = false
+    pub relay: Relay = Relay {}
+    /// The last part of the link, which nobody can guess.
+    pub code: str = ""
+    /// The page on the church Wi-Fi, "" when this computer is not on a network.
+    pub church: str = ""
+    pub online: Online = Online.Off
+    /// Without a relay, Cloudflare's cloudflared can open a "quick tunnel" to this computer: where that
+    /// program is, whether to use it, and the address it got, "" until that works.
+    pub tool: str = ""
+    pub wide: bool = false
+    pub tunnel: str = ""
+    /// The tunnel had to start again, which gives it another address.
+    pub moved: bool = false
+    pub online_readers: u64 = 0
+    pub church_readers: u64 = 0
+    gaps: Vec<Gap> = []
+    /// Where the pause that is still going on began.
+    since: i64 = 0
+    paras: Vec<Para> = []
+    verse: str = "null"
+    status: str = "waiting"
+    language: str = ""
+    told: str = ""
+}
+
+/// Paragraphs a page gets when it opens.
+const RECENT: u64 = 40
+/// Words come about this long after they were spoken. After a pause, what was said just before its
+/// end is still on its way and stays private.
+const LAG: i64 = 1500
+/// How far apart two sentences begin that the transcript may take for one.
+const NEAR: i64 = 700
+const UNKNOWN: u64 = std.u64.MAX
+
+priv fn end_of(x: captions.session.Session) -> i64 {
+    let w = x.transcript.words
+    if w.is_empty() { std.i64.MIN } else { w[w.len() - 1].t1 }
+}
+
+/// Starts sharing what is said from now on. What was said before stays here.
+pub fn Share.begin(mut s: Share, x: captions.session.Session) {
+    s.on = true
+    s.paused = false
+    s.gaps = if x.transcript.words.is_empty() { [] } else { [Gap { from: std.i64.MIN, to: end_of(x) }] }
+    s.paras = []
+    s.verse = "null"
+    s.status = "waiting"
+}
+
+pub fn Share.pause(mut s: Share, x: captions.session.Session) {
+    if s.paused { return }
+    s.paused = true
+    s.since = end_of(x)
+    s.look_again()
+}
+
+pub fn Share.go_on(mut s: Share, x: captions.session.Session) {
+    if !s.paused { return }
+    s.paused = false
+    if !x.transcript.words.is_empty() { s.gaps.push(Gap { from: s.since, to: end_of(x) + LAG }) }
+    s.look_again()
+}
+
+/// The transcript was cleared, and its clock starts again.
+pub fn Share.forget(mut s: Share) {
+    s.gaps = []
+    s.since = std.i64.MIN
+}
+
+priv fn Share.look_again(mut s: Share) { for i in 0..s.paras.len() { s.paras[i].rev = UNKNOWN } }
+
+/// Whether readers do not get what was said at `t`.
+priv fn Share.hidden(s: Share, t: i64) -> bool {
+    (s.paused && t >= s.since) || s.gaps.any({ g => t >= g.from && t < g.to })
+}
+
+/// A paragraph without what was said while sharing was off or paused.
+priv fn Share.shown(s: Share, t: captions.transcript.Transcript, p: captions.transcript.Paragraph) -> str {
+    let translated = p.text != t.text_from(p.from, p.to)
+    // Until its own is there, a sentence can have the translation of one that began just before it.
+    let private = translated && s.hidden(t.words[p.from].t0 - NEAR)
+    for k in p.from..p.to { if s.hidden(t.words[k].t0) { private = true } }
+    if !private { return p.text.clone() }
+    let out = ""
+    let i = p.from
+    while i < p.to {
+        // Word by word, but a translation is of whole sentences: one with a private word stays out.
+        let end = i + 1
+        let secret = s.hidden(t.words[i].t0) || (translated && s.hidden(t.words[i].t0 - NEAR))
+        while translated && end < p.to && (t.words[end].hidden || !captions.transcript.ends_sentence(t.words[end - 1].text)) {
+            if s.hidden(t.words[end].t0) { secret = true }
+            end += 1
+        }
+        if !secret {
+            let text = if translated { t.shown_from(i, end) } else { t.text_from(i, end) }
+            if !out.is_empty() && !text.is_empty() { out.push(" ") }
+            out.push(text)
+        }
+        i = end
+    }
+    out
+}
+
+/// How much of `b` is as in `a`: in bytes, and as the page counts.
+fn alike(a: str, b: str) -> (u64, u64) {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a.byte(i) == b.byte(i) { i += 1 }
+    i = b.floor_char_boundary(i)
+    let units: u64 = 0
+    for j in 0..i {
+        let c = b.byte(j)
+        // Not the later bytes of a letter; the rarest letters count for two.
+        if c < 128 || c >= 192 { units += 1 }
+        if c >= 240 { units += 1 }
+    }
+    (i, units)
+}
+
+/// The passage on the card, with a little around it. One that came up during a pause leaves the page as it was.
+priv fn Share.passage(s: Share, x: captions.session.Session, translation: u64) -> str {
+    let .Some(card) = x.current() else { return "null" }
+    let c = card.0
+    // A time can still move a little while the words are being heard, so one that began during a pause
+    // has to go on well after it.
+    if s.hidden(c.t1 - 1) || (s.hidden(c.t0) && s.hidden(std.num.max(c.t1 - NEAR, c.t0))) { return s.verse.clone() }
+    // It began during a pause and goes on after it: only the verse of now, not where it began.
+    if s.hidden(c.t0) { c.first = c.now; c.last = c.now }
+    let now = x.spot(c.now)
+    let absent = x.transcript.shown.say("This verse is not in this translation.", "Dette verset er ikke med i denne oversettelsen.")
+    let lines: Vec<Line> = []
+    for l in x.lines(c, translation, 2) {
+        if l.at + 12 < now || l.at > now + 8 { continue }
+        lines.push(Line { n: l.number.clone(), text: if l.text.is_empty() { absent.clone() } else { l.text.clone() }, read: l.read, now: l.now })
+    }
+    std.json.encode(Passage { label: x.label(c), lines: move lines })
+}
+
+/// Takes in how things are now, and gives the message for readers, "" when nothing changed.
+pub fn Share.news(mut s: Share, x: captions.session.Session, translation: u64, names: bool, status: str) -> str {
+    let t = x.transcript
+    let pieces: Vec<Piece> = []
+    let count = t.paragraphs.len()
+    // The speaker of the last paragraph on show.
+    let before: Option<u64> = .None
+    for i in 0..count {
+        let p = t.paragraphs[i]
+        let who = if names { t.name(p.speaker) } else { "" }
+        if i >= s.paras.len() { s.paras.push(Para { rev: UNKNOWN, who: "", head: false, text: "" }) }
+        let fresh = s.paras[i].rev != p.rev
+        let text = if fresh { s.shown(t, p) } else { "" }
+        let silent = if fresh { text.is_empty() } else { s.paras[i].text.is_empty() }
+        let head = !silent && (if before is .Some(b) { !t.same_person(b, p.speaker) } else { true })
+        if !silent { before = .Some(p.speaker) }
+        let old = s.paras[i]
+        if !fresh && old.who == who && old.head == head { continue }
+        if !fresh { text = old.text.clone() }
+        if old.text != text || old.who != who || old.head != head || old.rev == UNKNOWN {
+            let (at, k) = alike(old.text, text)
+            pieces.push(Piece { i, w: who.clone(), h: head, k, t: text[at..text.len()].clone() })
+        }
+        s.paras[i] = Para { rev: p.rev, who: move who, head, text: move text }
+    }
+    let parts: Vec<str> = []
+    if !pieces.is_empty() { parts.push("\"p\":${std.json.encode(pieces)}") }
+    if s.paras.len() > count { s.paras.truncate(count); parts.push("\"n\":$count") }
+    else if pieces.any({ p => p.k == 0 }) { parts.push("\"n\":$count") }
+    let verse = s.passage(x, translation)
+    if verse != s.verse { parts.push("\"v\":$verse"); s.verse = move verse }
+    let state = if s.paused { "paused" } else { status }
+    if state != s.status { parts.push("\"s\":${std.json.encode(state)}"); s.status = state.clone() }
+    let language = t.shown.code()
+    if language != s.language { parts.push("\"l\":${std.json.encode(language)}"); s.language = move language }
+    if s.church != s.told { parts.push("\"b\":${std.json.encode(s.church)}"); s.told = s.church.clone() }
+    if parts.is_empty() { "" } else { "{${std.text.join(parts, ",")}}" }
+}
+
+/// Everything a page needs that has just opened.
+pub fn Share.whole(s: Share) -> str {
+    let n = s.paras.len()
+    let pieces: Vec<Piece> = []
+    for i in n.saturating_sub(RECENT)..n {
+        let p = s.paras[i]
+        pieces.push(Piece { i, w: p.who.clone(), h: p.head, k: 0, t: p.text.clone() })
+    }
+    "{\"all\":true,\"s\":${std.json.encode(s.status)},\"l\":${std.json.encode(s.language)},\"n\":$n,\"p\":${std.json.encode(pieces)},\"v\":${s.verse},\"b\":${std.json.encode(s.church)}}"
+}
+
+/// Whether the page is on the internet by way of a tunnel and not the relay.
+pub fn Share.by_tunnel(s: Share) -> bool { s.relay.at.is_empty() && s.wide && !s.tool.is_empty() }
+
+/// The page on the internet, "" when there is none.
+pub fn Share.link(s: Share) -> str {
+    let at = if s.relay.at.is_empty() { s.tunnel.clone() } else { s.relay.at.clone() }
+    if at.is_empty() || s.code.is_empty() { "" } else { "$at/${s.code}" }
+}
+
+/// The link to hand out, "" while there is none yet.
+pub fn Share.best(s: Share) -> str {
+    let link = s.link()
+    if !link.is_empty() { link } else if s.online is .Connecting { "" } else { s.church.clone() }
+}
+
+pub fn Share.readers(s: Share) -> u64 { s.online_readers + s.church_readers }
+
+/// Reads a set-up code: "https://captions.example.org#KEY". `.None` when it is not one.
+pub fn relay_from(text: str) -> Option<Relay> {
+    let code = text.trim()
+    let at = code.find("#") ?? 0
+    if at == 0 { return .None }
+    let site = code[0..at].clone()
+    let key = code[at + 1..code.len()].clone()
+    while site.ends_with("/") { site = site[0..site.len() - 1].clone() }
+    // Plain http only for trying things out on this computer.
+    let safe = site.starts_with("https://") && site.len() > 8 || site.starts_with("http://localhost:")
+    let clean = key.len() >= 8 && key.len() <= 200
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { clean = false }
+    }
+    for i in 0..site.len() { let c = site.byte(i); if c <= 32 || c >= 127 || c == '"' || c == '?' { safe = false } }
+    if safe && clean { .Some(Relay { at: move site, key: move key }) } else { .None }
+}
+
+/// Letters and digits that are not taken for one another.
+const LETTERS: str = "abcdefghjkmnpqrstuvwxyz23456789"
+
+/// The last part of a new link. About 800 million million are possible.
+pub fn new_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out = ""
+    for _ in 0..10 { let i = std.rand.below(31)?; out.push(LETTERS[i..i + 1]) }
+    out
+}

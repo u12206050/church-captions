@@ -1,0 +1,800 @@
+/// Everything on screen. Large targets, plain words, strong contrast; colour is never the only
+/// sign of anything.
+namespace captions.view
+
+/// The few colours a theme needs.
+@derive(Copy)
+pub struct Palette {
+    pub bg: ui.Color
+    pub panel: ui.Color
+    pub text: ui.Color
+    pub quiet: ui.Color
+    pub accent: ui.Color
+    pub on_accent: ui.Color
+    pub line: ui.Color
+    pub hover: ui.Color
+    pub go: ui.Color
+    pub stop: ui.Color
+    pub on_go: ui.Color
+    /// Behind the verse being read, and the text on it.
+    pub mark: ui.Color
+    pub on_mark: ui.Color
+}
+
+fn rgb(hex: u32) -> ui.Color {
+    ui.Color.srgb((hex / 65536).to_u8(), (hex / 256 % 256).to_u8(), (hex % 256).to_u8(), 1.0)
+}
+
+pub fn palette(c: captions.settings.Colours) -> Palette {
+    match c {
+        .Dark => Palette { bg: rgb(0x14161A), panel: rgb(0x20242B), text: rgb(0xF4F3EE), quiet: rgb(0xB9BEC8), accent: rgb(0x8CCBFF), on_accent: rgb(0x0B1A28), line: rgb(0x3D444F), hover: rgb(0x2D333D), go: rgb(0x1E7A46), stop: rgb(0xB3362B), on_go: rgb(0xFFFFFF), mark: rgb(0x1F4A6E), on_mark: rgb(0xFFFFFF) }
+        .Light => Palette { bg: rgb(0xFCFBF7), panel: rgb(0xF0EEE6), text: rgb(0x14161A), quiet: rgb(0x474C55), accent: rgb(0x0B4F94), on_accent: rgb(0xFFFFFF), line: rgb(0xBDB9AC), hover: rgb(0xE3E0D5), go: rgb(0x176B3A), stop: rgb(0xA32A20), on_go: rgb(0xFFFFFF), mark: rgb(0xFFE08A), on_mark: rgb(0x14161A) }
+        .WhiteOnBlack => Palette { bg: rgb(0x000000), panel: rgb(0x000000), text: rgb(0xFFFFFF), quiet: rgb(0xFFFFFF), accent: rgb(0xFFFFFF), on_accent: rgb(0x000000), line: rgb(0xFFFFFF), hover: rgb(0x333333), go: rgb(0x000000), stop: rgb(0xFFFFFF), on_go: rgb(0xFFFFFF), mark: rgb(0xFFFFFF), on_mark: rgb(0x000000) }
+        .YellowOnBlack => Palette { bg: rgb(0x000000), panel: rgb(0x000000), text: rgb(0xFFEB3B), quiet: rgb(0xFFEB3B), accent: rgb(0xFFEB3B), on_accent: rgb(0x000000), line: rgb(0xFFEB3B), hover: rgb(0x333000), go: rgb(0x000000), stop: rgb(0xFFEB3B), on_go: rgb(0xFFEB3B), mark: rgb(0xFFEB3B), on_mark: rgb(0x000000) }
+    }
+}
+
+const TAP: f32 = 48.0
+const SMALL: f32 = 17.0
+
+pub fn transcript_scroll() -> ui.Id { ui.key("root").child("main").child("body").child("transcript").child("scroll") }
+pub fn card_scroll() -> ui.Id { ui.key("root").child("main").child("body").child("verses").child("card") }
+/// Verse `index` on the card at the side.
+pub fn card_verse(index: u64) -> ui.Id { card_scroll().child("text").child("v$index") }
+pub fn name_field() -> ui.Id { ui.key("root").child("sheet").child("middle").child("panel").child("name") }
+
+fn font(size: f32, bold: bool) -> ui.Font { ui.Font { size_pt: size, face: if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } } }
+
+fn para(p: Palette, size: f32, bold: bool) -> ui.Style {
+    ui.Style {
+        color: .Some(p.text)
+        font: ui.Font { size_pt: size, line_height: size * 1.42, face: if bold { ui.FACE_BOLD } else { ui.FACE_REGULAR } }
+    }
+}
+
+/// Room around a label of `size` that centres it in a target `TAP` high.
+fn snug(x: f32, size: f32) -> ui.Insets { ui.Insets.xy(x, (TAP - size * 1.2) / 2.0) }
+
+/// Below this width verses go under the text.
+const NARROW: f32 = 900.0
+/// From this width the bar says things in full.
+const ROOMY: f32 = 1180.0
+
+/// A button. `on` marks the current choice of a group: filled, not only tinted.
+fn button(mut v: ui.View<captions.app.Msg>, p: Palette, key: str, label: str, on: bool, w: ui.Sizing, move msg: captions.app.Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { p.accent } else { p.panel })
+        hover_bg: .Some(if on { p.accent } else { p.hover })
+        color: .Some(if on { p.on_accent } else { p.text })
+        border: .Some(if on { p.accent } else { p.line })
+        border_w: 1.5
+        radius: 10.0
+        pad: snug(16.0, SMALL)
+        text_align: .Some(.Center)
+        font: font(SMALL, on)
+    })
+    v.button_box(key, label, w, .Fixed { pt: TAP }, st, move msg)
+}
+
+fn label(mut v: ui.View<captions.app.Msg>, p: Palette, key: str, text: str, size: f32, bold: bool) {
+    let st = v.style(ui.Style { color: .Some(p.text), font: ui.Font { size_pt: size, line_height: size * 1.35, face: if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } } })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+pub fn draw(a: captions.app.App, mut v: ui.View<captions.app.Msg>) {
+    let p = palette(a.settings.colours)
+    let wide = v.width() >= NARROW
+    let root = v.style(ui.Style { bg: .Some(p.bg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        shortcuts(a, mut v)
+        v.col("main", ui.Box.fill()) { mut v =>
+            if a.bar { bar(a, p, mut v) }
+            notice(a, p, mut v)
+            let side = a.settings.verses is .Side
+            if wide || !side {
+                v.row("body", ui.Box.fill()) { mut v =>
+                    transcript(a, p, mut v)
+                    if side { verses(a, p, mut v, true) }
+                }
+            } else {
+                v.col("body", ui.Box.fill()) { mut v =>
+                    transcript(a, p, mut v)
+                    verses(a, p, mut v, false)
+                }
+            }
+        }
+        sheets(a, p, mut v)
+        toast(a, p, mut v)
+    }
+}
+
+/// Both the Mac's Command and Windows' Ctrl.
+fn shortcut(mut v: ui.View<captions.app.Msg>, ch: u32, msg: captions.app.Msg) {
+    v.key(.Char { ch }, ui.Mods { cmd: true }, msg.clone())
+    v.key(.Char { ch }, ui.Mods { ctrl: true }, msg.clone())
+}
+
+fn shortcuts(a: captions.app.App, mut v: ui.View<captions.app.Msg>) {
+    shortcut(mut v, 114, .StartStop)                          // R
+    shortcut(mut v, 61, .Bigger)                              // =
+    shortcut(mut v, 43, .Bigger)                              // +
+    shortcut(mut v, 45, .Smaller)                             // -
+    shortcut(mut v, 49, .Layout { to: .Latest })              // 1
+    shortcut(mut v, 50, .Layout { to: .Paragraphs })          // 2
+    shortcut(mut v, 51, .Layout { to: .FullPage })            // 3
+    shortcut(mut v, 98, .Verses { to: if a.settings.verses is .Side { .Off } else { .Side } }) // B
+    shortcut(mut v, 115, .Save)                               // S
+    shortcut(mut v, 104, .Bar)                                // H
+    v.key(.F { n: 11 }, ui.Mods {}, .FullScreen)
+    if !(a.sheet is .None) || a.naming.open { v.key(.Escape, ui.Mods {}, .Close) }
+}
+
+/// What the bar has room for. The rest is in the Display sheet.
+struct Fit { meter: bool, languages: bool, layouts: bool, share: bool, save: bool }
+
+/// About how wide a button is, with the gap beside it.
+fn taken(text: str) -> f32 { std.text.char_count(text).to_f32() * 8.4 + 45.0 }
+
+fn take(mut left: f32, w: f32) -> bool {
+    if left < w { return false }
+    left -= w
+    true
+}
+
+fn source_label(a: captions.app.App, width: f32) -> str {
+    let s = a.source_name()
+    if width >= ROOMY || s.len() <= 14 { s } else { a.t("Sound", "Lyd") }
+}
+
+fn share_label(a: captions.app.App, width: f32) -> str {
+    let n = a.share.readers()
+    if !a.share.on { a.t("Share", "Del") } else if a.share.paused { a.t("Paused", "Pause") } else if width < ROOMY { "● $n" } else { a.t("● Sharing · $n", "● Deler · $n") }
+}
+
+fn fit(a: captions.app.App, width: f32) -> Fit {
+    // The edges, Start and the two sizes are always there.
+    let left = width - 32.0 - 135.0 - 128.0 - taken(source_label(a, width)) - taken(a.t("Display", "Visning"))
+    // Always on show while sharing, so nobody forgets that others are reading along.
+    let on = a.share.on
+    if on { left -= taken(share_label(a, width)) }
+    let meter = take(mut left, 100.0)
+    let languages = take(mut left, taken(languages(a)))
+    let layouts = languages && take(mut left, taken(a.t("Latest", "Siste")) + taken(a.t("Paragraphs", "Avsnitt")) + taken(a.t("Full page", "Hel side")) - 12.0)
+    let share = on || (layouts && take(mut left, taken(share_label(a, width))))
+    Fit { meter, languages, layouts, share, save: layouts && share && take(mut left, taken(a.t("Save", "Lagre"))) }
+}
+
+fn bar(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let width = v.width()
+    let f = fit(a, width)
+    let st = v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets.xy(16.0, 12.0) })
+    v.row("bar", ui.Box { h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
+        start_button(a, p, mut v)
+        button(mut v, p, "source", source_label(a, width), false, .Hug, .Open { sheet: .Sound })
+        if f.languages { button(mut v, p, "languages", languages(a), false, .Hug, .Open { sheet: .Languages }) }
+        if f.meter { meter(a, p, mut v) }
+        v.space()
+        if f.layouts {
+            v.row("layouts", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v => layouts(a, p, mut v, .Hug) }
+        }
+        v.row("sizes", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+            button(mut v, p, "smaller", "A −", false, .Hug, .Smaller)
+            v.describe_label(a.t("Smaller text", "Mindre tekst"))
+            button(mut v, p, "bigger", "A +", false, .Hug, .Bigger)
+            v.describe_label(a.t("Bigger text", "Større tekst"))
+        }
+        if f.share {
+            button(mut v, p, "share", share_label(a, width), a.share.on, .Hug, .Open { sheet: .Share })
+            let n = a.share.readers()
+            if a.share.on { v.describe_label(if a.share.paused { a.t("Sharing is paused", "Delingen har pause") } else { a.t("Sharing. ${people(a, n)} reading.", "Deler. ${people(a, n)} leser.") }) }
+        }
+        button(mut v, p, "display", a.t("Display", "Visning"), false, .Hug, .Open { sheet: .Display })
+        if f.save { button(mut v, p, "transcript", a.t("Save", "Lagre"), false, .Hug, .Open { sheet: .Transcript }) }
+    }
+    let line = v.style(ui.Style { bg: .Some(p.line) })
+    v.rect("bar_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+}
+
+/// "Norsk", or "Norsk → English" when it is translated.
+fn languages(a: captions.app.App) -> str {
+    let (spoken, shown) = (a.settings.spoken.name(), a.settings.shown.name())
+    if spoken == shown { shown } else { "$spoken → $shown" }
+}
+
+fn layouts(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>, w: ui.Sizing) {
+    let l = a.settings.layout
+    button(mut v, p, "latest", a.t("Latest", "Siste"), l is .Latest, w, .Layout { to: .Latest })
+    button(mut v, p, "paragraphs", a.t("Paragraphs", "Avsnitt"), l is .Paragraphs, w, .Layout { to: .Paragraphs })
+    button(mut v, p, "full", a.t("Full page", "Hel side"), l is .FullPage, w, .Layout { to: .FullPage })
+}
+
+fn translations(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let b = a.session.on_show()
+    for t in b.translations {
+        button(mut v, p, t.name, captions.bible.title(t.name), t.name == b.translations[a.translation()].name, .Fill, .Translation { name: t.name.clone() })
+    }
+}
+
+fn start_button(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let on = a.status is .Listening
+    let text = match a.status { .Loading => a.t("Getting ready…", "Gjør klar…"), .Ready => "▶  Start", .Listening => a.t("■  Stop", "■  Stopp"), .Broken => a.t("Not ready", "Ikke klar") }
+    let plain = a.status is .Loading || a.status is .Broken
+    let contrast = a.settings.colours is .WhiteOnBlack || a.settings.colours is .YellowOnBlack
+    let fill = if plain { p.panel } else if on { p.stop } else { p.go }
+    let st = v.style(ui.Style {
+        bg: .Some(fill), hover_bg: .Some(fill)
+        color: .Some(if plain { p.quiet } else if on && contrast { p.on_accent } else { p.on_go })
+        border: .Some(if plain || contrast { p.line } else { fill }), border_w: 2.0
+        radius: 10.0, pad: snug(22.0, 19.0), text_align: .Some(.Center), font: font(19.0, true)
+    })
+    v.button_box("start", text, .Hug, .Fixed { pt: TAP }, st, .StartStop)
+}
+
+/// Shows that sound is arriving.
+fn meter(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    if !(a.status is .Listening) { return }
+    let track = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let level = v.style(ui.Style { bg: .Some(p.accent), radius: 6.0 })
+    // Loudness as we hear it: quiet speech should still move the bar.
+    let part = std.num.min(std.f32.sqrt(a.level) * 1.15, 1.0)
+    v.stack("meter", ui.Box { w: .Fixed { pt: 90.0 }, h: .Fixed { pt: 12.0 }, style: track }) { mut v =>
+        v.rect("level", ui.Box { w: .Fixed { pt: 90.0 * part }, h: .Fixed { pt: 12.0 }, style: level })
+        v.decorative()
+    }
+}
+
+fn notice(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    if a.trouble.is_empty() { return }
+    let st = v.style(ui.Style { bg: .Some(p.stop), pad: ui.Insets.xy(20.0, 12.0) })
+    let contrast = a.settings.colours is .WhiteOnBlack || a.settings.colours is .YellowOnBlack
+    let ink = v.style(ui.Style { color: .Some(if contrast { p.on_accent } else { p.on_go }), font: font(18.0, true) })
+    v.row("notice", ui.Box { h: .Hug, style: st }) { mut v => v.text_box("text", a.trouble, .Fill, .Hug, ink) }
+}
+
+// ---- transcript ----
+
+fn transcript(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let t = a.session.transcript
+    v.stack("transcript", ui.Box.fill()) { mut v =>
+        if t.is_empty() && !a.waiting() { empty(a, p, mut v) }
+        else {
+            match a.settings.layout {
+                .Latest => latest(a, p, mut v)
+                .Paragraphs => paragraphs(a, p, mut v)
+                .FullPage => full_page(a, p, mut v)
+            }
+            if !a.follow && !(a.settings.layout is .Latest) {
+                let over = v.style(ui.Style { overlay: true, blocks_input: false })
+                v.col("back", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, style: over, pad: ui.Insets.all(18.0) }) { mut v =>
+                    button(mut v, p, "follow", a.t("↓  Back to the latest words", "↓  Til de siste ordene"), true, .Hug, .Follow)
+                }
+            }
+        }
+    }
+}
+
+fn empty(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let size = std.num.clamp(a.settings.points() * 1.1, 24.0, 60.0)
+    let text = match a.status {
+        .Loading => a.t("Getting ready. The first start can take a few seconds.", "Gjør klar. Den første starten kan ta noen sekunder.")
+        .Ready => a.t("Press Start, and what is said will appear here.", "Trykk Start, så kommer det som blir sagt, her.")
+        .Listening => a.t("Listening…", "Lytter…")
+        .Broken => a.t("The app cannot listen yet. The reason is shown above.", "Appen kan ikke lytte ennå. Årsaken står ovenfor.")
+    }
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets.all(48.0) }) { mut v =>
+        let st = v.style(ui.Style { color: .Some(p.quiet), text_align: .Some(.Center), font: ui.Font { size_pt: size, line_height: size * 1.4 } })
+        v.text_box("hint", text, .Fill, .Hug, st)
+    }
+}
+
+/// Stands where the next words will come while another language is spoken.
+fn waiting(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>, size: f32) {
+    if !a.waiting() { return }
+    let s = a.settings.spoken
+    let st = v.style(ui.Style { color: .Some(p.quiet), font: font(std.num.max(size, 16.0), false) })
+    v.text_box("waiting", a.t("Waiting for ${s.called(a.settings.shown)}…", "Venter på ${s.called(a.settings.shown)}…"), .Fill, .Hug, st)
+}
+
+/// Only worth naming people once there is more than one, or one has a name.
+pub fn naming_people(a: captions.app.App) -> bool {
+    if !a.settings.speakers { return false }
+    a.session.transcript.voices() > 1 || a.session.transcript.paragraphs.any({ x => !a.session.transcript.given_name(x.speaker).is_empty() })
+}
+
+/// A speaker's name, which opens the naming sheet.
+fn speaker(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>, index: u64, size: f32, w: ui.Sizing, hint: bool = true) {
+    let who = a.session.transcript.paragraphs[index].speaker
+    let name = a.session.transcript.name(who)
+    let st = v.style(ui.Style {
+        color: .Some(p.accent), hover_bg: .Some(p.hover), radius: 8.0
+        bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, if hint { 6.0 } else { 0.0 })
+        font: ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD }
+    })
+    // Say what a press does until the person has a name.
+    let known = !a.session.transcript.given_name(who).is_empty()
+    v.button_box("who", if known || !hint { name } else { a.t("$name – add name", "$name – legg til navn") }, w, .Hug, st, .Name { speaker: who, paragraph: index })
+    v.describe_label(if known { a.t("$name. Change the name", "$name. Endre navnet") } else { a.t("$name. Add a name", "$name. Legg til et navn") })
+}
+
+fn latest(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let t = a.session.transcript
+    let size = a.settings.points()
+    let st = v.style(para(p, size, a.settings.bold))
+    let names = naming_people(a)
+    let from = t.last_sentences(a.settings.sentences)
+    let first = t.paragraphs.find_index({ x => x.to > from }) ?? 0
+    let clip = v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(40.0, 32.0) })
+    v.col("latest", ui.Box { w: .Fill, h: .Fill, justify: .End, gap: size * 0.5, style: clip }) { mut v =>
+        for i in first..t.paragraphs.len() {
+            let x = t.paragraphs[i]
+            v.col_ix(i, ui.Box { h: .Hug }) { mut v =>
+                if names && (i == first || !t.same_person(x.speaker, t.paragraphs[i - 1].speaker)) { speaker(a, p, mut v, i, std.num.max(size * 0.5, 18.0), .Hug) }
+                if x.from >= from { v.text_box("text", x.text, .Fill, .Hug, st) }
+                else { v.text_box("text", t.shown_from(from, x.to), .Fill, .Hug, st) }
+                v.describe_live_polite()
+                if a.settings.verses is .Inside { inside(a, p, mut v, i, size * 0.8) }
+            }
+        }
+        waiting(a, p, mut v, size * 0.6)
+    }
+}
+
+/// Changes whenever paragraph `i` would look different, so one that did not is not laid out again.
+/// A long service has hundreds of paragraphs, and only the last one or two are ever moving.
+fn stamp(a: captions.app.App, i: u64, heading: bool) -> u64 {
+    let s = a.settings
+    let x = a.session.transcript.paragraphs[i]
+    let n = x.rev * 131 + s.size
+    n = n * 4 + match s.colours { .Dark => 0, .Light => 1, .WhiteOnBlack => 2, .YellowOnBlack => 3 }
+    n = n * 8 + if s.bold { 1 } else { 0 } + if heading { 2 } else { 0 } + if s.verses is .Inside { 4 } else { 0 }
+    if s.verses is .Inside {
+        let t = a.session.transcript
+        n = n * 16 + a.translation()
+        for c in a.session.verses {
+            if c.t1 >= t.words[x.from].t0 && c.t1 <= t.words[x.to - 1].t1 {
+                n = (n % 1000000007) * 100003 + c.last * 31 + c.now + 1
+                n = (n % 1000000007) * 211 + a.session.read_in(c).count({ r => r })
+            }
+        }
+    }
+    n
+}
+
+fn paragraphs(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let t = a.session.transcript
+    let size = a.settings.points()
+    let names = naming_people(a)
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(36.0, 24.0) })
+    v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("page", ui.Box { h: .Hug, gap: size * 0.75, style: pad }) { mut v =>
+            if a.first > 0 { button(mut v, p, "start", a.t("↑  Show from the beginning", "↑  Vis fra begynnelsen"), false, .Hug, .FromBeginning) }
+            for i in a.first..t.paragraphs.len() {
+                let x = t.paragraphs[i]
+                let heading = names && (i == a.first || !t.same_person(x.speaker, t.paragraphs[i - 1].speaker))
+                v.col_rev("p$i", stamp(a, i, heading), ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                    if heading { speaker(a, p, mut v, i, std.num.max(size * 0.7, 16.0), .Hug) }
+                    let st = v.style(para(p, size, a.settings.bold))
+                    v.text_box("text", x.text, .Fill, .Hug, st)
+                    if a.settings.verses is .Inside { inside(a, p, mut v, i, size * 0.9) }
+                }
+            }
+            waiting(a, p, mut v, size * 0.8)
+        }
+    }
+}
+
+fn full_page(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let t = a.session.transcript
+    let size = a.settings.points()
+    let names = naming_people(a)
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(20.0, 14.0) })
+    v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("page", ui.Box { h: .Hug, gap: size * 0.3, style: pad }) { mut v =>
+            if a.first > 0 { button(mut v, p, "start", a.t("↑  Show from the beginning", "↑  Vis fra begynnelsen"), false, .Hug, .FromBeginning) }
+            for i in a.first..t.paragraphs.len() {
+                let x = t.paragraphs[i]
+                let heading = names && (i == a.first || !t.same_person(x.speaker, t.paragraphs[i - 1].speaker))
+                v.row_rev("r$i", stamp(a, i, heading) * 2 + if names { 1 } else { 0 }, ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+                    if names {
+                        v.col("side", ui.Box { w: .Fixed { pt: std.num.max(size * 7.5, 110.0) }, h: .Hug }) { mut v =>
+                            if heading { speaker(a, p, mut v, i, std.num.max(size * 0.85, 13.0), .Fill, false) }
+                        }
+                    }
+                    let st = v.style(ui.Style { color: .Some(p.text), font: ui.Font { size_pt: size, line_height: size * 1.3, face: if a.settings.bold { ui.FACE_BOLD } else { ui.FACE_REGULAR } } })
+                    v.col("what", ui.Box { h: .Hug }) { mut v =>
+                        v.text_box("text", x.text, .Fill, .Hug, st)
+                        if a.settings.verses is .Inside { inside(a, p, mut v, i, size) }
+                    }
+                }
+            }
+            waiting(a, p, mut v, size)
+        }
+    }
+}
+
+/// Verses quoted under the paragraph they were read in.
+fn inside(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>, paragraph: u64, size: f32) {
+    let t = a.session.transcript
+    let x = t.paragraphs[paragraph]
+    let (t0, t1) = (t.words[x.from].t0, t.words[x.to - 1].t1)
+    for i in 0..a.session.verses.len() {
+        let c = a.session.verses[i]
+        if c.t1 < t0 || c.t1 > t1 { continue }
+        let st = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.accent), border_w: 1.5, radius: 10.0, pad: ui.Insets.xy(18.0, 14.0) })
+        v.col_at("room", i, ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+            v.col("verse", ui.Box { h: .Hug, gap: 6.0, style: st }) { mut v =>
+                reference(a, p, mut v, c, size)
+                passage(a, p, mut v, c, size)
+            }
+        }
+    }
+}
+
+// ---- verses ----
+
+fn reference(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>, c: captions.session.Citation, size: f32) {
+    let head = v.style(ui.Style { color: .Some(p.accent), font: ui.Font { size_pt: size * 1.05, face: ui.FACE_BOLD } })
+    v.text_box("ref", "${a.session.label(c)}  (${captions.bible.title(a.session.on_show().translations[a.translation()].name)})", .Fill, .Hug, head)
+    v.describe_heading()
+}
+
+/// The verses of a passage, with `more` around it. Those that have been read are marked, filled so
+/// they stand out from across a room and without telling colours apart, and the one being read now
+/// is bold as well.
+fn verse_lines(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>, c: captions.session.Citation, more: u64, size: f32) {
+    for x in a.session.lines(c, a.translation(), more) {
+        let ink = if x.read { p.on_mark } else if x.inside { p.text } else { p.quiet }
+        let face = ui.Font { size_pt: size, line_height: size * 1.4, face: if x.now { ui.FACE_BOLD } else if a.settings.bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+        let st = v.style(ui.Style { color: .Some(ink), font: face })
+        // Text has no background of its own, so the fill is a box around it.
+        let around = v.style(ui.Style { bg: .Some(if x.read { p.mark } else { p.panel }), radius: 10.0, pad: ui.Insets.xy(12.0, if !x.read { 0.0 } else if v.width() < NARROW { 6.0 } else { 10.0 }) })
+        v.col("v${x.at}", ui.Box { h: .Hug, style: around }) { mut v => v.text_box("text", "${x.number}  ${or_absent(a, x.text)}", .Fill, .Hug, st) }
+    }
+}
+
+fn or_absent(a: captions.app.App, text: str) -> str {
+    if text.is_empty() { a.t("This verse is not in this translation.", "Dette verset er ikke med i denne oversettelsen.") } else { text.clone() }
+}
+
+/// A passage in the chosen translation, for under a paragraph. Of a long one, the part being read.
+fn passage(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>, c: captions.session.Citation, size: f32) {
+    let lines = a.session.lines(c, a.translation(), 0)
+    if lines.len() != 1 { verse_lines(a, p, mut v, c, 0, size); return }
+    let st = v.style(ui.Style { color: .Some(p.text), font: ui.Font { size_pt: size, line_height: size * 1.4, face: if a.settings.bold { ui.FACE_BOLD } else { ui.FACE_REGULAR } } })
+    v.text_box("only", or_absent(a, lines[0].text), .Fill, .Hug, st)
+}
+
+fn verses(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>, beside: bool) {
+    let size = std.num.clamp(captions.settings.SIZES[a.settings.size] * 0.88, 18.0, if beside { 54.0 } else { 26.0 })
+    let w = std.num.clamp(size * 16.0, 360.0, std.num.max(v.width() * 0.42, 360.0))
+    let st = v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets.all(18.0) })
+    let box_ = if beside { ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 14.0, style: st } } else { ui.Box { w: .Fill, h: .Fixed { pt: v.height() * 0.48 }, gap: 10.0, style: st } }
+    let line = v.style(ui.Style { bg: .Some(p.line) })
+    if beside { v.rect("side_line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line }) } else { v.rect("side_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line }) }
+    v.col("verses", box_) { mut v =>
+        if beside { v.row("books", ui.Box { h: .Hug, gap: 4.0 }) { mut v => translations(a, p, mut v) } }
+        if a.card() is .Some(c) { reference(a, p, mut v, c, size) }
+        v.scroll("card", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("text", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                if a.card() is .Some(c) { verse_lines(a, p, mut v, c, 8, size) }
+                else { label(mut v, p, "none", a.t("Bible verses appear here when they are read or mentioned.", "Bibelvers kommer her når de blir lest eller nevnt."), size * 0.85, false) }
+            }
+        }
+        if a.card() is .Some(_) {
+            v.row("step", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                button(mut v, p, "back", a.t("‹  Before", "‹  Forrige"), false, .Fill, .StepVerse { back: true })
+                v.describe_label(a.t("Verse before", "Forrige vers"))
+                button(mut v, p, "next", a.t("After  ›", "Neste  ›"), false, .Fill, .StepVerse { back: false })
+                v.describe_label(a.t("Verse after", "Neste vers"))
+                if !beside { translations(a, p, mut v) }
+            }
+        }
+        if a.picked is .Some(_) && a.session.verses.len() > 0 { button(mut v, p, "live", a.t("Follow the reading", "Følg lesningen"), true, .Fill, .ShowLatest) }
+        // With very large text the verses need the room more than the list does.
+        if beside && v.height() - 460.0 > size * 9.0 { earlier(a, p, mut v) }
+        if beside { find_box(a, p, mut v) }
+    }
+}
+
+/// Up to three passages before this one, newest first and each once.
+fn earlier(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let .Some(now) = a.session.current() else { return }
+    let seen: Vec<str> = [a.session.label(now.0)]
+    let show: Vec<u64> = []
+    let i = now.1
+    while i > 0 && show.len() < 3 {
+        i -= 1
+        let name = a.session.label(a.session.verses[i])
+        if seen.contains(name) { continue }
+        seen.push(move name)
+        show.push(i)
+    }
+    if show.is_empty() { return }
+    v.col("earlier", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        label(mut v, p, "title", a.t("Earlier", "Tidligere"), SMALL, true)
+        for i in show {
+            let st = v.style(ui.Style { color: .Some(p.accent), hover_bg: .Some(p.hover), bg: .Some(ui.Color.clear()), radius: 8.0, pad: ui.Insets.xy(8.0, 8.0), font: font(SMALL + 1.0, false) })
+            v.button_box("e$i", a.session.label(a.session.verses[i]), .Fill, .Hug, st, .ShowVerse { index: i })
+        }
+    }
+}
+
+fn field(p: Palette, mut v: ui.View<captions.app.Msg>, value: str) -> ui.FieldSpec {
+    let st = v.style(ui.Style { bg: .Some(p.bg), color: .Some(if value.is_empty() { p.quiet } else { p.text }), caret_ink: .Some(p.text), border: .Some(p.line), border_w: 1.5, radius: 10.0, pad: ui.Insets.xy(12.0, 8.0), font: font(19.0, false) })
+    ui.FieldSpec { h: .Fixed { pt: TAP }, style: st }
+}
+
+fn find_box(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    v.col("find", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        v.key(.Enter, ui.Mods {}, .Find)
+        v.row("line", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            let spec = field(p, mut v, a.find)
+            v.field("ref", a.t("Find a verse: John 3:16", "Finn et vers: Johannes 3,16"), a.find, spec, { move text => captions.app.Msg.FindTyped { text: move text } })
+            button(mut v, p, "go", a.t("Find", "Finn"), false, .Hug, .Find)
+        }
+        if a.find_failed { label(mut v, p, "no", a.t("That verse was not found. Try “John 3:16”.", "Fant ikke verset. Prøv «Johannes 3,16»."), SMALL, true) }
+    }
+}
+
+// ---- sheets ----
+
+fn sheet(p: Palette, mut v: ui.View<captions.app.Msg>, title: str, body: |mut ui.View<captions.app.Msg>| -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.6)) })
+    v.stack("sheet", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: clear })
+        v.on_click(.Close)
+        v.decorative()
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.panel), border: .Some(p.line), border_w: 2.0, radius: 16.0, pad: ui.Insets.all(24.0) })
+            v.col("panel", ui.Box { w: .Fill, max_w: 620.0, h: .Hug, gap: 14.0, style: st }) { mut v =>
+                v.describe_dialog()
+                label(mut v, p, "title", title, 26.0, true)
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// Rows that need `needs` in height, scrolling when the window leaves them only `room`.
+fn rows(mut v: ui.View<captions.app.Msg>, needs: f32, room: f32, body: |mut ui.View<captions.app.Msg>| -> ()) {
+    let tall = if needs > room { ui.Sizing.Fixed { pt: std.num.max(room, 120.0) } } else { ui.Sizing.Fixed { pt: needs } }
+    v.scroll("rows", ui.Box { w: .Fill, h: tall }) { mut v =>
+        v.col("all", ui.Box { h: .Hug, gap: 14.0 }) { mut v => body(mut v) }
+    }
+}
+
+fn sheets(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    if a.naming.open {
+        sheet(p, mut v, a.t("Who is speaking?", "Hvem snakker?")) { mut v => name_sheet(a, a.naming, p, mut v) }
+        return
+    }
+    match a.sheet {
+        .None => {}
+        .Sound => sheet(p, mut v, a.t("Where should the app listen?", "Hvor skal appen lytte?")) { mut v => sound_sheet(a, p, mut v) }
+        .Languages => sheet(p, mut v, a.t("Languages", "Språk")) { mut v => languages_sheet(a, p, mut v) }
+        .Display => sheet(p, mut v, a.t("Display", "Visning")) { mut v => display_sheet(a, p, mut v) }
+        .Transcript => sheet(p, mut v, a.t("Transcript", "Teksten")) { mut v => transcript_sheet(a, p, mut v) }
+        .Share => sheet(p, mut v, a.t("Share with phones", "Del med telefoner")) { mut v => share_sheet(a, p, mut v) }
+    }
+}
+
+fn name_sheet(a: captions.app.App, n: captions.app.Naming, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    v.key(.Enter, ui.Mods {}, .NameSave)
+    let spec = field(p, mut v, n.text)
+    v.field("name", a.t("Type a name, such as Pastor John", "Skriv et navn, for eksempel Pastor Johan"), n.text, spec, { move text => captions.app.Msg.NameTyped { text: move text } })
+    let here = a.session.transcript.name(n.speaker)
+    let others = a.session.transcript.people().filter({ x => x != here })
+    if !others.is_empty() {
+        label(mut v, p, "or", a.t("Or somebody already heard:", "Eller en du alt har hørt:"), SMALL, false)
+        v.col("people", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            for i in 0..std.num.min(others.len(), 6) { button(mut v, p, "p$i", others[i], n.text == others[i], .Fill, .NameTyped { text: others[i].clone() }) }
+        }
+    }
+    button(mut v, p, "only", if n.only_here { a.t("☑  Only this paragraph", "☑  Bare dette avsnittet") } else { a.t("☐  Only this paragraph", "☐  Bare dette avsnittet") }, false, .Fill, .NameOnlyHere)
+    v.describe_switch(n.only_here)
+    v.row("ends", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+        button(mut v, p, "cancel", a.t("Cancel", "Avbryt"), false, .Fill, .Close)
+        button(mut v, p, "save", a.t("Save", "Lagre"), true, .Fill, .NameSave)
+    }
+}
+
+fn sound_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let mic = a.settings.source == captions.engine.MICROPHONE
+    // 62 is a button and the gap after it.
+    rows(mut v, (a.devices.len() + 2).to_f32() * 62.0 - 14.0, v.height() - 270.0) { mut v =>
+        button(mut v, p, "computer", a.t("Sound playing on this computer", "Lyd som spilles på denne maskinen"), !mic, .Fill, .ComputerSound)
+        button(mut v, p, "usual", a.t("Usual microphone", "Vanlig mikrofon"), mic && a.settings.device.is_empty(), .Fill, .Microphone { name: "" })
+        for i in 0..a.devices.len() {
+            let d = a.devices[i]
+            button(mut v, p, "d$i", d, mic && a.settings.device == d, .Fill, .Microphone { name: d.clone() })
+        }
+    }
+    label(mut v, p, "tip", a.t("A cable from the church sound desk gives the best result. It shows up here as a microphone.", "En kabel fra lydmikseren i kirken gir best resultat. Den vises her som en mikrofon."), SMALL, false)
+    button(mut v, p, "close", a.t("Close", "Lukk"), false, .Fill, .Close)
+}
+
+fn languages_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let s = a.settings
+    choice(mut v, p, "spoken", a.t("Spoken in the room", "Det som snakkes")) { mut v =>
+        for l in [captions.language.Language.English, .Norwegian] { button(mut v, p, l.code(), l.name(), s.spoken == l, .Fill, .Spoken { to: l }) }
+    }
+    choice(mut v, p, "shown", a.t("Shown on the screen", "Det som vises")) { mut v =>
+        for l in [captions.language.Language.English, .Norwegian] { button(mut v, p, l.code(), l.name(), s.shown == l, .Fill, .Shown { to: l }) }
+    }
+    label(mut v, p, "about", if s.spoken == s.shown {
+        a.t("The words appear as they are said.", "Ordene kommer slik de blir sagt.")
+    } else {
+        a.t("The words are translated on this computer, about a second after they are said. Translations can be wrong.", "Ordene blir oversatt på denne maskinen, omtrent ett sekund etter at de er sagt. Oversettelsen kan inneholde feil.")
+    }, SMALL, false)
+    button(mut v, p, "close", a.t("Done", "Ferdig"), true, .Fill, .Close)
+}
+
+fn choice(mut v: ui.View<captions.app.Msg>, p: Palette, key: str, title: str, body: |mut ui.View<captions.app.Msg>| -> ()) {
+    v.col(key, ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        label(mut v, p, "title", title, SMALL, true)
+        v.row("row", ui.Box { h: .Hug, gap: 6.0 }) { mut v => body(mut v) }
+    }
+}
+
+fn display_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let s = a.settings
+    let f = fit(a, v.width())
+    let needs = 586.0 + (if f.layouts { 0.0 } else { 94.0 }) + (if f.languages && f.share { 0.0 } else { 62.0 })
+    rows(mut v, needs, v.height() - 200.0) { mut v =>
+        if !f.layouts { choice(mut v, p, "layout", a.t("Layout", "Oppsett")) { mut v => layouts(a, p, mut v, .Fill) } }
+        choice(mut v, p, "colours", a.t("Colours", "Farger")) { mut v =>
+            button(mut v, p, "dark", a.t("Dark", "Mørk"), s.colours is .Dark, .Fill, .Colours { to: .Dark })
+            button(mut v, p, "light", a.t("Light", "Lys"), s.colours is .Light, .Fill, .Colours { to: .Light })
+        }
+        v.row("contrast", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            button(mut v, p, "white", a.t("White on black", "Hvitt på svart"), s.colours is .WhiteOnBlack, .Fill, .Colours { to: .WhiteOnBlack })
+            button(mut v, p, "yellow", a.t("Yellow on black", "Gult på svart"), s.colours is .YellowOnBlack, .Fill, .Colours { to: .YellowOnBlack })
+        }
+        choice(mut v, p, "text", a.t("Text", "Tekst")) { mut v =>
+            button(mut v, p, "smaller", a.t("A −   Smaller", "A −   Mindre"), false, .Fill, .Smaller)
+            button(mut v, p, "bigger", a.t("A +   Bigger", "A +   Større"), false, .Fill, .Bigger)
+            button(mut v, p, "bold", if s.bold { a.t("☑  Bold", "☑  Fet") } else { a.t("☐  Bold", "☐  Fet") }, false, .Fill, .Bold)
+            v.describe_switch(s.bold)
+        }
+        choice(mut v, p, "sentences", a.t("Sentences in “Latest”: ${s.sentences}", "Setninger i «Siste»: ${s.sentences}")) { mut v =>
+            button(mut v, p, "fewer", a.t("−   Fewer", "−   Færre"), false, .Fill, .FewerSentences)
+            button(mut v, p, "more", a.t("+   More", "+   Flere"), false, .Fill, .MoreSentences)
+        }
+        choice(mut v, p, "verses", a.t("Bible verses", "Bibelvers")) { mut v =>
+            button(mut v, p, "side", a.t("At the side", "Ved siden av"), s.verses is .Side, .Fill, .Verses { to: .Side })
+            button(mut v, p, "inside", a.t("In the text", "I teksten"), s.verses is .Inside, .Fill, .Verses { to: .Inside })
+            button(mut v, p, "off", a.t("Hidden", "Skjult"), s.verses is .Off, .Fill, .Verses { to: .Off })
+        }
+        choice(mut v, p, "interpreter", a.t("When someone interprets", "Når noen tolker")) { mut v =>
+            let only = a.t("Show only ${s.spoken.called(a.settings.shown)}", "Vis bare ${s.spoken.called(a.settings.shown)}")
+            button(mut v, p, "english", if s.english_only { "☑  $only" } else { "☐  $only" }, false, .Fill, .EnglishOnly)
+            v.describe_switch(s.english_only)
+        }
+        choice(mut v, p, "more", a.t("More", "Mer")) { mut v =>
+            button(mut v, p, "speakers", if s.speakers { a.t("☑  Speaker names", "☑  Navn") } else { a.t("☐  Speaker names", "☐  Navn") }, false, .Fill, .Speakers)
+            v.describe_switch(s.speakers)
+            button(mut v, p, "full", a.t("Full screen", "Fullskjerm"), false, .Fill, .FullScreen)
+            button(mut v, p, "save", a.t("Save…", "Lagre…"), false, .Fill, .Open { sheet: .Transcript })
+        }
+        // What has no button at the top.
+        if !f.languages || !f.share {
+            v.row("others", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                if !f.languages { button(mut v, p, "languages", a.t("Languages…", "Språk…"), false, .Fill, .Open { sheet: .Languages }) }
+                if !f.share { button(mut v, p, "share", a.t("Share with phones…", "Del med telefoner…"), false, .Fill, .Open { sheet: .Share }) }
+            }
+        }
+    }
+    button(mut v, p, "close", a.t("Done", "Ferdig"), true, .Fill, .Close)
+}
+
+fn transcript_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    if a.clearing {
+        label(mut v, p, "sure", a.t("This removes everything on screen, with the speaker names. It cannot be undone.", "Dette fjerner alt på skjermen, også navnene. Det kan ikke angres."), 20.0, false)
+        v.row("ends", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+            button(mut v, p, "keep", a.t("Keep it", "Behold"), true, .Fill, .Close)
+            button(mut v, p, "clear", a.t("Remove it", "Fjern"), false, .Fill, .Clear)
+        }
+        return
+    }
+    label(mut v, p, "about", a.t("Nothing is stored unless you save it here.", "Ingenting blir lagret hvis du ikke lagrer det her."), SMALL, false)
+    button(mut v, p, "file", a.t("Save as a text file in Documents", "Lagre som tekstfil i Dokumenter"), false, .Fill, .Save)
+    button(mut v, p, "copy", a.t("Copy all the text", "Kopier hele teksten"), false, .Fill, .Copy)
+    button(mut v, p, "new", a.t("Clear and start again…", "Tøm og begynn på nytt…"), false, .Fill, .ClearAsk)
+    button(mut v, p, "close", a.t("Close", "Lukk"), true, .Fill, .Close)
+}
+
+fn people(a: captions.app.App, n: u64) -> str { if n == 1 { a.t("1 person", "1 person") } else { a.t("$n people", "$n personer") } }
+
+const CODE: f32 = 208.0
+
+fn share_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let s = a.share
+    if a.renewing {
+        label(mut v, p, "sure", a.t("The old link and QR code stop working. Everyone needs the new one, and printed codes have to be printed again.", "Den gamle lenken og QR-koden slutter å virke. Alle trenger den nye, og trykte koder må trykkes på nytt."), 20.0, false)
+        v.row("ends", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+            button(mut v, p, "keep", a.t("Keep this link", "Behold lenken"), true, .Fill, .ShareNewAsk)
+            button(mut v, p, "new", a.t("Make a new link", "Lag en ny lenke"), false, .Fill, .ShareNew)
+        }
+        return
+    }
+    if !s.on && a.coding {
+        label(mut v, p, "about", a.t("With a set-up code the link stays the same every week, so you can print the QR code. You get it from the person who set up sharing for your church.", "Med en oppsettskode er lenken den samme hver uke, så du kan skrive ut QR-koden. Du får den av personen som har satt opp delingen for kirken."), 19.0, false)
+        label(mut v, p, "without", a.t("Did nobody give you one? You can share without it: press Back, then Start sharing.", "Har du ikke fått noen? Du kan dele uten: trykk Tilbake og så Begynn å dele."), SMALL, false)
+        v.row("relay", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            v.key(.Enter, ui.Mods {}, .RelaySave)
+            let spec = field(p, mut v, a.relay_typed)
+            v.field("code", a.t("Set-up code", "Oppsettskode"), a.relay_typed, spec, { move text => captions.app.Msg.RelayTyped { text: move text } })
+            button(mut v, p, "use", a.t("Use", "Bruk"), true, .Hug, .RelaySave)
+        }
+        if a.relay_wrong { label(mut v, p, "wrong", a.t("That is not a complete set-up code. It starts with https:// and has a # in it.", "Dette er ikke en hel oppsettskode. Den begynner med https:// og har en # i seg."), SMALL, true) }
+        label(mut v, p, "secret", a.t("Keep the code to yourself, like a password. Readers only need the link.", "Hold koden for deg selv, som et passord. De som skal lese, trenger bare lenken."), SMALL, false)
+        button(mut v, p, "back", a.t("Back", "Tilbake"), false, .Fill, .RelayAsk)
+        return
+    }
+    if !s.on {
+        let relay = !s.relay.at.is_empty()
+        let tunnel = !relay && !s.tool.is_empty()
+        label(mut v, p, "about", a.t("People read along on their own phone, in the text size they like. Sound is not shared, and nothing is kept.", "Folk leser med på sin egen telefon, i den størrelsen de liker. Lyden deles ikke, og ingenting blir lagret."), 19.0, false)
+        if tunnel {
+            label(mut v, p, "tunnel", a.t("The link works everywhere, and is a new one each time you start. The text goes by way of Cloudflare. Anyone who has the link can read it.", "Lenken virker overalt, og er ny hver gang du begynner. Teksten går gjennom Cloudflare. Alle som har lenken, kan lese den."), SMALL, false)
+        } else if !relay {
+            label(mut v, p, "church", a.t("On this computer, sharing works for phones on the church Wi-Fi. A link that works everywhere needs one more program, cloudflared, which is free. Ask the person who looks after this computer to install it.", "På denne maskinen virker delingen for telefoner på trådløsnettet i kirken. En lenke som virker overalt, trenger ett program til, cloudflared, som er gratis. Be den som tar seg av maskinen, om å installere det."), SMALL, false)
+        }
+        button(mut v, p, "start", a.t("Start sharing", "Begynn å dele"), true, .Fill, .Share { on: true })
+        if tunnel { button(mut v, p, "here", a.t("Only on the church Wi-Fi", "Bare på trådløsnettet i kirken"), false, .Fill, .ShareHere) }
+        // Few people have one, and nobody needs it.
+        button(mut v, p, "code", if relay { a.t("Change the set-up code…", "Bytt oppsettskode…") } else { a.t("I have a set-up code…", "Jeg har en oppsettskode…") }, false, .Fill, .RelayAsk)
+        button(mut v, p, "close", a.t("Close", "Lukk"), false, .Fill, .Close)
+        return
+    }
+    let link = s.best()
+    let online = !s.link().is_empty()
+    let backup = online && !s.church.is_empty()
+    rows(mut v, if backup { 450.0 } else { 340.0 }, v.height() - 200.0) { mut v =>
+        v.row("top", ui.Box { h: .Hug, gap: 20.0, align: .Start }) { mut v =>
+            if !a.code.is_none() && a.code_of == link {
+                v.image("qr", ui.Size { w: CODE, h: CODE }, a.code)
+                v.describe_image(a.t("QR code with the link", "QR-kode med lenken"))
+            }
+            v.col("side", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                let n = s.readers()
+                label(mut v, p, "how", if s.paused { a.t("Paused", "Pause") } else if n == 0 { a.t("Nobody is reading yet", "Ingen leser ennå") } else { a.t("${people(a, n)} reading", "${people(a, n)} leser") }, 24.0, true)
+                label(mut v, p, "state", match s.online {
+                    .Up => if s.moved { a.t("This link is new. The one before stopped working, so please send this one.", "Denne lenken er ny. Den forrige sluttet å virke, så send denne.") } else if s.by_tunnel() { a.t("The link works everywhere, until you stop sharing.", "Lenken virker overalt, til du slutter å dele.") } else { a.t("The link works everywhere.", "Lenken virker overalt.") }
+                    .Connecting => if s.by_tunnel() { a.t("Making a link that works everywhere. This takes about 20 seconds…", "Lager en lenke som virker overalt. Det tar omtrent 20 sekunder…") } else { a.t("Connecting to the internet link…", "Kobler til på internett…") }
+                    .Lost => a.t("The internet link is not working. Trying again. Phones on the church Wi-Fi can still read along.", "Internettlenken virker ikke. Prøver igjen. Telefoner på trådløsnettet i kirken kan fortsatt lese med.")
+                    .Replaced => a.t("Another computer now shares with this link. To take over, stop and start sharing here.", "En annen maskin deler nå med denne lenken. For å ta over, stopp og begynn å dele her.")
+                    .Refused => a.t("The set-up code is not accepted any more. Ask the person who gave it to you for a new one. Phones on the church Wi-Fi can still read along.", "Oppsettskoden blir ikke godtatt lenger. Be den som ga deg den, om en ny. Telefoner på trådløsnettet i kirken kan fortsatt lese med.")
+                    .Off => if link.is_empty() { a.t("This computer is not on a network, so nobody can connect yet.", "Denne maskinen er ikke på et nettverk, så ingen kan koble seg til ennå.") } else { a.t("For phones on the church Wi-Fi.", "For telefoner på trådløsnettet i kirken.") }
+                }, SMALL, false)
+                if !link.is_empty() {
+                    label(mut v, p, "link", link, SMALL, true)
+                    button(mut v, p, "copy", a.t("Copy link", "Kopier lenken"), true, .Fill, .ShareCopy { church: !online })
+                }
+            }
+        }
+        v.row("run", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+            button(mut v, p, "pause", if s.paused { a.t("Go on sharing", "Del videre") } else { "Pause" }, s.paused, .Fill, .SharePause)
+            button(mut v, p, "stop", a.t("Stop sharing", "Slutt å dele"), false, .Fill, .Share { on: false })
+            button(mut v, p, "new", a.t("New link…", "Ny lenke…"), false, .Fill, .ShareNewAsk)
+        }
+        if backup {
+            choice(mut v, p, "church", a.t("If the internet fails, on the church Wi-Fi: ${s.church}", "Hvis internett svikter, på trådløsnettet i kirken: ${s.church}")) { mut v =>
+                button(mut v, p, "copy", a.t("Copy the Wi-Fi link", "Kopier lenken for trådløsnettet"), false, .Fill, .ShareCopy { church: true })
+            }
+        }
+        label(mut v, p, "private", a.t("What is said during a pause is never sent. If this computer asks whether Church Captions may accept connections, choose Allow.", "Det som blir sagt i en pause, blir aldri sendt. Hvis maskinen spør om Church Captions kan ta imot tilkoblinger, velg Tillat."), SMALL, false)
+    }
+    button(mut v, p, "close", a.t("Done", "Ferdig"), true, .Fill, .Close)
+}
+
+fn toast(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    if a.toast.is_empty() { return }
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toast", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, style: over, pad: ui.Insets.all(28.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(p.accent), color: .Some(p.on_accent), radius: 12.0, pad: ui.Insets.xy(22.0, 14.0), font: font(19.0, true) })
+        v.text("text", a.toast, st)
+        v.describe_live_polite()
+    }
+}

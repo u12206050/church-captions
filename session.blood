@@ -1,0 +1,597 @@
+/// One service: the transcript and the Bible verses that came up in it. Everything heard passes
+/// through here, so what is being read can put right what was heard.
+namespace captions.session
+
+/// A passage that was named or read aloud. Verses are indexes into the Bible.
+@derive(Copy, Eq, Show)
+pub struct Citation {
+    pub first: u64
+    pub last: u64
+    /// The verse reached so far.
+    pub now: u64
+    /// When it was spoken.
+    pub t0: i64
+    pub t1: i64
+    /// The words themselves were heard, not only the reference.
+    pub read: bool
+}
+
+@derive(Copy)
+struct Opened {
+    /// When the first word that named it was said, and when the last one was over.
+    t: i64
+    end: i64
+    place: captions.refs.Place
+    /// The verse to show until one is named or read, or 0: "the next chapter", "the end of Romans".
+    verse: u64
+}
+
+/// A word at `t` that was probably "verse", if `first..=last` turns out to be read.
+@derive(Copy)
+struct Doubt { t: i64, first: u64, last: u64 }
+
+priv fn Doubt.settled_by(d: Doubt, c: Citation) -> bool {
+    c.t1 > d.t && c.t0 - d.t < GAP && c.last >= d.first && c.first <= d.last
+}
+
+pub struct Session {
+    pub transcript: captions.transcript.Transcript = captions.transcript.Transcript {}
+    /// In the language that is spoken. Every verse below is a place in this one.
+    pub bible: captions.bible.Bible = captions.bible.Bible {}
+    /// In the language on screen, when that is another. It is only read from, not searched.
+    abroad: captions.bible.Bible = captions.bible.Bible {}
+    names: Vec<str> = []
+    pub verses: Vec<Citation> = []
+    opened: Vec<Opened> = []
+    /// Everything that said where the reader was, in the order it was found. `verses` follows from
+    /// it, so words that are revised take only their own evidence with them.
+    marks: Vec<Citation> = []
+    doubts: Vec<Doubt> = []
+    /// Everything heard, in any language, and what of it is in another language than the one chosen. The
+    /// transcript only gets the rest while `english_only` is set.
+    heard: Vec<captions.transcript.Word> = []
+    other: Vec<bool> = []
+    keep_open: i64 = 0
+    pub english_only: bool = false
+}
+
+/// Longest passage kept as one: Psalm 119, read from beginning to end.
+const SPAN: u64 = 176
+/// How far back in a long passage the reader is still followed word by word.
+const BACK: u64 = 30
+/// After this long without a word of it, the same passage counts as opened again.
+const GAP: i64 = 120000
+
+pub fn Session.new(move bible: captions.bible.Bible) -> Session {
+    let names = bible.names()
+    let t = captions.transcript.Transcript { shown: bible.lang }
+    t.speak(bible.lang, 0)
+    Session { transcript: move t, bible: move bible, names: move names }
+}
+
+/// The Bibles in a language by file name: the bundled ones first, since the first one's numbering
+/// leads, then any the user added.
+const ENGLISH: [str; 10] = ["KJV", "BSB", "WEB", "NKJV", "NIV", "ESV", "NLT", "NASB", "CSB", "AMP"]
+const NORWEGIAN: [str; 6] = ["NB1930", "BIBEL2011", "NB88", "BGO", "BIBEL1978", "BIBEL1985"]
+
+/// Whether a Bible by this name is a Norwegian one.
+pub fn is_norwegian(name: str) -> bool { NORWEGIAN.to_vec().contains(name) }
+
+priv fn read(dirs: Vec<str>, lang: captions.language.Language) -> captions.bible.Bible needs { std.sys.Fs } {
+    let b = captions.bible.Bible { lang }
+    let names: Vec<str> = if lang is .English { ENGLISH.to_vec() } else { NORWEGIAN.to_vec() }
+    for d in dirs {
+        for n in names {
+            if b.translations.any({ t => t.name == n }) { continue }
+            let text = std.sys.Fs.read_text("$d/$n.txt") ?? ""
+            if !text.is_empty() { let _ = b.add(n, move text) }
+        }
+    }
+    b
+}
+
+/// Loads the Bibles for one spoken language and the one on screen.
+pub fn load(dirs: Vec<str>, spoken: captions.language.Language = .English, shown: captions.language.Language = .English) -> Session needs { std.sys.Fs } {
+    let b = read(dirs, spoken)
+    b.finish()
+    let s = Session.new(move b)
+    if shown != spoken { s.abroad = read(dirs, shown) }
+    s.transcript.shown = shown
+    s
+}
+
+/// Takes the place of `old` once the Bibles are loaded, keeping every word already heard and
+/// looking for the verses in them.
+pub fn Session.take_over(mut s: Session, mut old: Session) {
+    let shown = s.transcript.shown
+    std.mem.swap(mut s.transcript, mut old.transcript)
+    std.mem.swap(mut s.heard, mut old.heard)
+    std.mem.swap(mut s.other, mut old.other)
+    s.keep_open = old.keep_open
+    s.english_only = old.english_only
+    if s.transcript.shown != shown { s.transcript.show(shown, !s.transcript.untranslated) }
+    if old.bible.is_empty() || old.bible.lang == s.bible.lang { s.look(0) } else { s.translate_marks(old) }
+    if s.english_only { let _ = s.sift(s.begun(), std.i64.MAX) }
+}
+
+/// Takes over the verses that were found in the language spoken before: the same ones, at other places.
+priv fn Session.translate_marks(mut s: Session, old: Session) {
+    for m in old.marks {
+        let (a, z, n) = (old.elsewhere(m.first, s.bible), old.elsewhere(m.last, s.bible), old.elsewhere(m.now, s.bible))
+        if a is .Some(first) && z is .Some(last) && n is .Some(now) {
+            let c = Citation { first, last: std.num.max(first, last), now, ..m }
+            s.marks.push(c)
+            s.place(c)
+        }
+    }
+    s.opened = old.opened.clone()
+    s.look(s.transcript.since())
+}
+
+/// Where verse `i` is in a Bible that may number in another way.
+priv fn Session.elsewhere(s: Session, i: u64, b: captions.bible.Bible) -> Option<u64> {
+    b.index_of(captions.numbering.across(s.bible.ref_at(i), s.bible.lang, b.lang))
+}
+
+/// Where verse `i` is in the Bible on screen.
+pub fn Session.spot(s: Session, i: u64) -> u64 { if s.abroad.is_empty() { i } else { s.elsewhere(i, s.abroad) ?? 0 } }
+
+/// The Bible on screen.
+pub fn Session.on_show(s: Session) -> view captions.bible.Bible {
+    if s.abroad.is_empty() { s.bible } else { s.abroad }
+}
+
+/// One verse on screen, in or around a passage.
+pub struct Line {
+    /// Its place in the Bible on screen.
+    pub at: u64
+    /// "16", or "2:1" in the chapter after the passage's own.
+    pub number: str
+    /// "" when this translation leaves it out.
+    pub text: str
+    pub inside: bool
+    pub read: bool
+    pub now: bool
+}
+
+/// The verses of a passage in the Bible on screen, with up to `more` on each side of it.
+pub fn Session.lines(s: Session, c: Citation, translation: u64, more: u64) -> Vec<Line> {
+    let b = s.on_show()
+    let first = s.spot(c.first)
+    let (last, now) = (std.num.max(s.spot(c.last), first), s.spot(c.now))
+    let read: Vec<bool> = Vec.filled(last - first + 1, false)
+    let heard = s.read_in(c)
+    for i in 0..heard.len() {
+        let at = s.spot(c.first + i)
+        if heard[i] && at >= first && at <= last { read[at - first] = true }
+    }
+    // One verse can be two in the other language.
+    for i in 1..read.len() { if i + 1 < read.len() && read[i - 1] && read[i + 1] { read[i] = true } }
+    let (lo, hi) = if more > 0 { b.around(first, last, more) } else { (first, last) }
+    lo = std.num.max(lo, now.saturating_sub(if more > 0 { 30 } else { 8 }))
+    hi = std.num.min(hi, if more > 0 { now + 30 } else { lo + 11 })
+    let chapter = b.ref_at(first).chapter
+    let out: Vec<Line> = []
+    for i in lo..=hi {
+        let r = b.ref_at(i)
+        let text = b.verse_text(translation, i)
+        if text.is_empty() && i != now { continue }
+        let inside = i >= first && i <= last
+        out.push(Line {
+            at: i, number: if r.chapter == chapter { "${r.verse}" } else { "${r.chapter}${captions.bible.colon(b.lang)}${r.verse}" }
+            text, inside, read: inside && read[i - first], now: i == now
+        })
+    }
+    out
+}
+
+pub fn Session.clear(mut s: Session) {
+    s.transcript.clear()
+    s.verses = []
+    s.opened = []
+    s.marks = []
+    s.doubts = []
+    s.heard = []
+    s.other = []
+}
+
+/// Takes in revised words. Returns true when a passage was added or moved on.
+pub fn Session.hear(mut s: Session, from: i64, move words: Vec<captions.transcript.Word>, keep_open: i64) -> bool {
+    let at = s.heard.len()
+    while at > 0 && s.heard[at - 1].t0 >= from { at -= 1 }
+    s.heard.truncate(at)
+    s.other.truncate(at)
+    for w in words { s.heard.push(w.clone()); s.other.push(false) }
+    s.keep_open = keep_open
+    if s.english_only { s.sift(s.recent(), from) } else { s.write_down(from, move words) }
+}
+
+/// Takes in who spoke when.
+pub fn Session.set_turns(mut s: Session, from: i64, turns: Vec<captions.transcript.Turn>) {
+    s.transcript.set_turns(from, turns)
+    if s.english_only { let _ = s.sift(s.recent(), std.i64.MAX) }
+}
+
+/// Leaves out everything that is not in the language chosen, or brings it back.
+pub fn Session.set_english_only(mut s: Session, on: bool) {
+    if on == s.english_only { return }
+    s.english_only = on
+    // What was said while another language was chosen stays as it is.
+    let at = s.begun()
+    if on { let _ = s.sift(at, std.i64.MAX); return }
+    let words: Vec<captions.transcript.Word> = []
+    for i in at..s.heard.len() { s.other[i] = false; words.push(s.heard[i].clone()) }
+    let _ = s.write_down(if at == 0 { std.i64.MIN } else { s.transcript.language_since() }, move words)
+}
+
+/// Whether the latest words were left out.
+pub fn Session.skipping(s: Session) -> bool { s.english_only && !s.other.is_empty() && s.other[s.other.len() - 1] }
+
+/// The first word heard since the language now spoken was chosen.
+priv fn Session.begun(s: Session) -> u64 {
+    let since = s.transcript.language_since()
+    s.heard.find_index({ w => w.t0 >= since }) ?? s.heard.len()
+}
+
+/// The first word whose language may still change: who said it can come half a minute late.
+priv fn Session.recent(s: Session) -> u64 {
+    let i = s.heard.len()
+    let end = if i > 0 { s.heard[i - 1].t1 } else { 0 }
+    while i > 0 && s.heard[i - 1].t0 > end - 90000 { i -= 1 }
+    std.num.max(i, s.begun())
+}
+
+/// Decides again which words from `at` on are in the language chosen. The transcript is written again from the
+/// moment `since`, or from the first word that changed.
+priv fn Session.sift(mut s: Session, at: u64, since: i64) -> bool {
+    let n = s.heard.len()
+    // Some way back, for what each voice said.
+    let (from, begun) = (at, s.begun())
+    while from > begun && s.heard[from - 1].t0 > s.heard[at.saturating_sub(1)].t1 - 150000 { from -= 1 }
+    let got = captions.language.others(s.bible, s.heard, from, s.transcript.turns, from > begun && s.other[from - 1])
+    let first = n - s.heard.count({ w => w.t0 >= since })
+    for i in at..n {
+        if got[i - from] != s.other[i] { first = std.num.min(first, i); s.other[i] = got[i - from] }
+    }
+    if first == n && since == std.i64.MAX { return false }
+    while first > 0 && first < n && s.heard[first - 1].t0 >= s.heard[first].t0 { first -= 1 }
+    let words: Vec<captions.transcript.Word> = []
+    for i in first..n {
+        if s.other[i] { continue }
+        let w = s.heard[i].clone()
+        w.skipped = i > 0 && s.other[i - 1]
+        words.push(move w)
+    }
+    s.write_down(if first < n { std.num.min(since, s.heard[first].t0) } else { since }, move words)
+}
+
+/// Puts words into the transcript, from `from` on, and looks for verses in them.
+priv fn Session.write_down(mut s: Session, from: i64, move words: Vec<captions.transcript.Word>) -> bool {
+    let known = s.transcript.people()
+    for i in 0..words.len() {
+        if captions.correct.fix_name(s.bible, s.names, known, words[i].text) is .Some(w) { words[i].text = w.clone() }
+    }
+    let at = s.transcript.hear(from, move words, s.keep_open)
+    let before = s.verses.clone()
+    // What the replaced words said about verses goes with them.
+    s.opened.retain({ o => o.t < from })
+    s.doubts.retain({ d => d.t < from })
+    let marks = s.marks.len()
+    s.marks.retain({ m => m.t1 < from })
+    if s.marks.len() < marks {
+        s.verses = []
+        let kept = s.marks.clone()
+        for m in kept { s.place(m) }
+    }
+    s.look(at)
+    s.verses != before
+}
+
+/// Looks for passages in the words from `at` on, in the order they were spoken.
+priv fn Session.look(mut s: Session, at: u64) {
+    let n = s.transcript.words.len()
+    if n == 0 || s.bible.is_empty() { return }
+    let marks = s.marks.len()
+    let named = s.references(s.lead(at))
+    let known: Option<captions.refs.Place> = .None
+    let next: u64 = 0
+    let checked = at
+    let end = std.num.min(at + 1, n)
+    loop {
+        // Passages named: "John chapter three, verse sixteen".
+        while next < named.len() && named[next].0 < end { s.mark(named[next].1); next += 1 }
+        // Passages recognised by their words, wherever they are in the Bible.
+        if end == n || end - checked >= 14 {
+            let from = end.saturating_sub(40)
+            // Once another chapter is named, the verse before it must not hide the next one.
+            let turned = from
+            if s.turned_to(s.transcript.words[end - 1].t1) is .Some(o) { while turned < end && s.transcript.words[turned].t0 < o.t { turned += 1 } }
+            let found: Option<Citation> = if turned > from { s.quoted(turned, end) } else { .None }
+            if found is .None { found = s.quoted(from, end) }
+            if found is .Some(c) { s.mark(c) }
+            checked = end
+        }
+        // The reader's place in the passage that is open.
+        if s.reading(end) is .Some(c) { s.mark(c) }
+        // While no chapter has been named, the passage just recognised gives "in the next chapter" its
+        // meaning, so look again.
+        if s.opened.is_empty() && s.marks.len() > marks {
+            let v = s.bible.ref_at(s.marks[s.marks.len() - 1].now)
+            let place: Option<captions.refs.Place> = .Some(captions.refs.Place { book: v.book, chapter: v.chapter })
+            if place != known {
+                known = place
+                named = s.references(s.lead(at))
+                if !s.opened.is_empty() { continue }
+            }
+        }
+        if end == n { break }
+        end = std.num.min(end + 4, n)
+    }
+}
+
+/// Where to begin looking for references when the words from `at` on are new: far enough back that
+/// none found before is cut off from what it leans on, such as Luke in "what Luke said about it in
+/// the second chapter".
+priv fn Session.lead(s: Session, at: u64) -> u64 {
+    let from = at.saturating_sub(captions.refs.REACH + 5)
+    let (i, k) = (std.num.min(at, s.transcript.words.len()), s.opened.len())
+    while k > 0 && from > 0 {
+        k -= 1
+        while i > 0 && s.transcript.words[i - 1].t0 >= s.opened[k].t { i -= 1 }
+        if i < from { break }
+        if i < from + captions.refs.REACH { from = i.saturating_sub(captions.refs.REACH) }
+    }
+    s.transcript.whole(from)
+}
+
+/// Finds the references named from word `start` on and has them written out ("John 3:16").
+/// Returns each passage with the last word that named it.
+priv fn Session.references(mut s: Session, start: u64) -> Vec<(u64, Citation)> {
+    let n = s.transcript.words.len()
+    let out: Vec<(u64, Citation)> = []
+    let groups: Vec<captions.transcript.Written> = []
+    // Those from here on are found again. "The next chapter" must not count from itself.
+    let since = s.transcript.words[start].t0
+    s.opened.retain({ o => o.t < since })
+    let open: Option<captions.refs.Place> = if s.opened.is_empty() { .None } else { .Some(s.opened[s.opened.len() - 1].place) }
+    let text = ""
+    let ends: Vec<u64> = []
+    for i in start..n {
+        if i > start { text.push(" ") }
+        text.push(s.transcript.words[i].text)
+        ends.push(text.len())
+    }
+    let read: Vec<(u64, captions.refs.Place)> = []
+    if open is .None {
+        for m in s.marks {
+            if !m.read || m.t1 + GAP < since { continue }
+            let p = s.bible.ref_at(m.now)
+            // It counts from the first word after it.
+            if s.transcript.words[start..n].find_index({ w => w.t0 >= m.t1 }) is .Some(i) {
+                read.push((if i == 0 { 0 } else { ends[i - 1] }, captions.refs.Place { book: p.book, chapter: p.chapter }))
+            }
+        }
+    }
+    for f in captions.refs.find(s.bible, text, open, read) {
+        let (a, z) = (ends.count({ e => e <= f.from }), std.num.min(ends.count({ e => e < f.to }), ends.len() - 1))
+        // The marks around it stay: “John one verse sixteen,” becomes “John 1:16,”.
+        let begins = if a == 0 { 0 } else { ends[a - 1] + 1 }
+        let line = "${text[begins..f.from]}${f.written(s.bible, text)}${text[f.to..ends[z]]}"
+        let abroad = s.reference_abroad(f)
+        if !abroad.is_empty() { abroad = "${text[begins..f.from]}$abroad${text[f.to..ends[z]]}" }
+        if line != text[begins..ends[z]] || !abroad.is_empty() { groups.push(captions.transcript.Written { from: start + a, to: start + z, text: move line, abroad: move abroad }) }
+
+        let (t0, t1) = (s.transcript.words[start + a].t0, s.transcript.words[start + z].t1)
+        s.opened.push(Opened { t: t0, end: t1, place: captions.refs.Place { book: f.book, chapter: f.chapter }, verse: if f.turn { std.num.max(f.first, 1) } else { 0 } })
+        if f.first == 0 || f.turn { continue }
+        let .Some(first) = s.bible.index_of(captions.bible.Ref { book: f.book, chapter: f.chapter, verse: f.first }) else { continue }
+        if f.doubt is .Some(at) {
+            let t = s.transcript.words[start + ends.count({ e => e <= at })].t0
+            if !s.doubts.any({ d => d.t == t }) { s.doubts.push(Doubt { t, first, last: first + (f.last - f.first) }) }
+        }
+        out.push((start + z, Citation { first, last: std.num.min(first + (f.last - f.first), first + SPAN - 1), now: first, t0, t1, read: false }))
+    }
+    s.transcript.write(start, groups)
+    out
+}
+
+/// A reference by book, chapter and verse as it is written in the language on screen, or "" when
+/// that is the one spoken, or when it is said in a way that is better translated.
+priv fn Session.reference_abroad(s: Session, f: captions.refs.Found) -> str {
+    if s.abroad.is_empty() || !f.plain() { return "" }
+    let (from, to) = (s.bible.lang, s.abroad.lang)
+    if f.first == 0 { return "${captions.bible.book_name(f.book, to)} ${f.chapter}" }
+    let a = captions.numbering.across(captions.bible.Ref { book: f.book, chapter: f.chapter, verse: f.first }, from, to)
+    if f.last <= f.first { return a.label(to) }
+    let z = captions.numbering.across(captions.bible.Ref { book: f.book, chapter: f.chapter, verse: f.last }, from, to)
+    if a.chapter == z.chapter { "${a.label(to)}-${z.verse}" } else { "${a.label(to)}-${z.chapter}${captions.bible.colon(to)}${z.verse}" }
+}
+
+/// Where the reader is after word `end`, if they are still in or near the open passage.
+priv fn Session.reading(s: Session, end: u64) -> Option<Citation> {
+    if s.verses.is_empty() || end == 0 { return .None }
+    let c = s.verses[s.verses.len() - 1]
+    let w = s.transcript.words[end - 1]
+    if w.t1 - c.t1 > GAP { return .None }
+    let ids: Vec<u32> = []
+    // Only words spoken since the passage was opened, and no more than a line of them.
+    let k = end
+    while k > 0 && end - k < 12 && s.transcript.words[k - 1].t0 >= c.t0 { k -= 1 }
+    for i in k..end {
+        let id = s.bible.encode(captions.words.tokens(s.transcript.words[i].text, s.bible.lang))
+        ids.push(if id.len() == 1 { id[0] } else { std.u32.MAX })
+    }
+    let book = s.bible.ref_at(c.now).book
+    let lo = std.num.max(std.num.min(c.first, c.now.saturating_sub(3)), c.now.saturating_sub(BACK))
+    let hi = std.num.min(std.num.min(std.num.max(c.last, c.now + 5), c.now + BACK), s.bible.len() - 1)
+    while s.bible.ref_at(lo).book != book { lo += 1 }
+    while s.bible.ref_at(hi).book != book { hi -= 1 }
+    let v = s.bible.follow(ids, c.now, lo, hi, w.t1 - c.t1 < 6000)?
+    .Some(Citation { first: v, last: v, now: v, t0: w.t0, t1: w.t1, read: true })
+}
+
+/// The passage read in words `from..to`, putting right the words that were misheard.
+priv fn Session.quoted(mut s: Session, from: u64, to: u64) -> Option<Citation> {
+    let heard: Vec<str> = []
+    let ids: Vec<u32> = []
+    for i in from..to {
+        let w = s.transcript.words[i].text.clone()
+        let id = s.bible.encode(captions.words.tokens(w, s.bible.lang))
+        ids.push(if id.len() == 1 { id[0] } else { std.u32.MAX })
+        heard.push(move w)
+    }
+    let m = s.bible.find(ids, s.near(s.transcript.words[to - 1].t1))?
+    if captions.correct.fix_quote(s.bible, mut heard, m) > 0 {
+        for i in from..to { s.transcript.replace_word(i, heard[i - from]) }
+    }
+    .Some(Citation {
+        first: m.first, last: m.last, now: m.last
+        t0: s.transcript.words[from + m.from].t0, t1: s.transcript.words[from + m.to - 1].t1
+        read: true
+    })
+}
+
+/// The chapter named before `t` with no verse of it, or of any other, since: "in the next chapter we
+/// read".
+priv fn Session.turned_to(s: Session, t: i64) -> Option<Opened> {
+    let k = s.opened.len()
+    while k > 0 && s.opened[k - 1].t > t { k -= 1 }
+    if k == 0 { return .None }
+    let o = s.opened[k - 1]
+    if t - o.t < GAP && (s.verses.is_empty() || o.t > s.verses[s.verses.len() - 1].t1) { .Some(o) } else { .None }
+}
+
+/// Where the speaker has turned to since the last verse: the start of "the next chapter".
+priv fn Session.ahead(s: Session) -> Option<Citation> {
+    let n = s.opened.len()
+    let k = n
+    while k > 0 {
+        k -= 1
+        let o = s.opened[k]
+        if o.place != s.opened[n - 1].place || (!s.verses.is_empty() && o.t <= s.verses[s.verses.len() - 1].t1) { break }
+        if o.verse == 0 { continue }
+        let i = s.bible.index_of(captions.bible.Ref { book: o.place.book, chapter: o.place.chapter, verse: o.verse })?
+        return .Some(Citation { first: i, last: i, now: i, t0: o.t, t1: o.end, read: false })
+    }
+    .None
+}
+
+/// What to show now, and how many of `verses` came before it.
+pub fn Session.current(s: Session) -> Option<(Citation, u64)> {
+    let n = s.verses.len()
+    if s.ahead() is .Some(c) { return .Some((c, n)) }
+    if n > 0 { .Some((s.verses[n - 1], n - 1)) } else { .None }
+}
+
+/// The verses most likely to be read at `t`: anywhere in a chapter just named, else around the
+/// last one.
+priv fn Session.near(s: Session, t: i64) -> Option<(u64, u64)> {
+    if s.turned_to(t) is .Some(o) {
+        let first = s.bible.index_of(captions.bible.Ref { book: o.place.book, chapter: o.place.chapter, verse: 1 })?
+        return .Some((first, first + s.bible.verses_in(o.place.book, o.place.chapter) - 1))
+    }
+    if s.verses.is_empty() { return .None }
+    let now = s.verses[s.verses.len() - 1].now
+    .Some((now.saturating_sub(1), now + 3))
+}
+
+priv fn Session.mark(mut s: Session, c: Citation) {
+    s.marks.push(c)
+    s.place(c)
+    if !c.read { return }
+    // "The last scene in John 21", and then John 21:25 is read: it was "verse".
+    let met: Vec<Doubt> = []
+    for d in s.doubts { if d.settled_by(c) { met.push(d) } }
+    if met.is_empty() { return }
+    s.doubts.retain({ d => !d.settled_by(c) })
+    for d in met {
+        if s.transcript.words.find_index({ w => w.t0 == d.t }) is .Some(i) {
+            let heard = s.transcript.words[i].text.clone()
+            let many = captions.words.plain(heard) == "scenes"
+            s.transcript.replace_word(i, captions.correct.dress(heard, if many { "verses" } else { "verse" }))
+            let _ = s.references(s.lead(i))
+        }
+    }
+}
+
+/// Adds a passage, or moves the open one on or back. The latest words decide the verse being read.
+priv fn Session.place(mut s: Session, c: Citation) {
+    let k = s.verses.len()
+    while k > 0 {
+        k -= 1
+        let v = s.verses[k]
+        let newest = k + 1 == s.verses.len()
+        // Near enough to be one passage. A verse passed over in between was read too fast to catch.
+        let joins = c.first <= v.last + 2 && c.last + 2 >= v.first && s.bible.ref_at(c.first).book == s.bible.ref_at(v.first).book
+        let (first, last) = (std.num.min(v.first, c.first), std.num.max(v.last, c.last))
+        if joins && c.t0 - v.t1 < GAP && c.t1 >= v.t0 && (newest || c.t0 <= v.t1) && last - first < SPAN {
+            s.verses[k] = Citation {
+                first, last
+                now: if c.t1 >= v.t1 { c.now } else { v.now }
+                t0: std.num.min(v.t0, c.t0), t1: std.num.max(v.t1, c.t1), read: v.read || c.read
+            }
+            return
+        }
+        // Words from before this passage can only belong to an older one.
+        if c.t1 >= v.t1 { break }
+    }
+    if s.verses.is_empty() || c.t1 >= s.verses[s.verses.len() - 1].t1 { s.verses.push(c) }
+}
+
+/// Which verses of a passage have been read aloud, from its first to its last. The verse being
+/// read is always one of them.
+pub fn Session.read_in(s: Session, c: Citation) -> Vec<bool> {
+    let n = c.last - c.first + 1
+    let heard: Vec<u64> = Vec.filled(n, 0)
+    let k = s.marks.len()
+    while k > 0 && s.marks[k - 1].t1 + GAP > c.t0 {
+        k -= 1
+        let m = s.marks[k]
+        if m.t0 < c.t0 || m.t1 > c.t1 || m.last < c.first || m.first > c.last { continue }
+        if !m.read {
+            // Announced, and moments later the reader is found just past it: "Verse sixteen. Always
+            // rejoice. Pray without ceasing." Verses that short are over before they are recognised.
+            let next = s.marks.find_index({ x => x.read && x.t0 >= m.t1 && x.t0 - m.t1 < 5000 && x.first > m.first && x.first <= m.first + 2 })
+            if next is .Some(j) && m.first >= c.first && s.marks[j].first <= c.last {
+                for v in m.first..s.marks[j].first { heard[v - c.first] += 2 }
+            }
+            continue
+        }
+        for v in std.num.max(m.first, c.first)..=std.num.min(m.last, c.last) { heard[v - c.first] += 1 }
+    }
+    // One glimpse on its own may be a mistake. Beside a verse that was read it is a short verse.
+    let at = c.now - c.first
+    let sure = Vec.from_fn(n, { i =>
+        i == at || heard[i] > 1 || (heard[i] == 1 && ((i > 0 && heard[i - 1] > 0) || (i + 1 < n && heard[i + 1] > 0)))
+    })
+    // A single verse between two that were read went by too fast to catch.
+    Vec.from_fn(n, { i => sure[i] || (i > 0 && i + 1 < n && sure[i - 1] && sure[i + 1]) })
+}
+
+/// "John 3:16-18" for a citation, in the language on screen.
+pub fn Session.label(s: Session, c: Citation) -> str {
+    let b = s.on_show()
+    let (first, last) = (s.spot(c.first), s.spot(c.last))
+    let a = b.ref_at(first)
+    let name = a.label(b.lang)
+    if last <= first { return name }
+    let z = b.ref_at(last)
+    if a.chapter == z.chapter { "$name-${z.verse}" } else { "$name-${z.chapter}${captions.bible.colon(b.lang)}${z.verse}" }
+}
+
+/// Finds a typed reference such as "john 3 16" or "1 cor 13:4-7", in either language.
+pub fn Session.lookup(s: Session, typed: str) -> Option<Citation> {
+    if s.bible.is_empty() { return .None }
+    let shown = s.on_show().lang
+    for lang in [shown, shown.other()] {
+        let b = if lang == s.bible.lang || s.abroad.is_empty() { s.bible } else { s.abroad }
+        for f in captions.refs.find_in(b, lang, typed, .None) {
+            let verse = std.num.max(f.first, 1)
+            let there = captions.numbering.across(captions.bible.Ref { book: f.book, chapter: f.chapter, verse }, lang, s.bible.lang)
+            let .Some(first) = s.bible.index_of(there) else { continue }
+            let last = std.num.min(first + std.num.max(f.last, verse) - verse, first + SPAN - 1)
+            return .Some(Citation { first, last, now: first, t0: -1, t1: -1, read: false })
+        }
+    }
+    .None
+}

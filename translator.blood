@@ -1,0 +1,29 @@
+/// Translating, one sentence at a time, on a thread of its own: it takes up to a second.
+/// Everything happens on this device (see `native/translate.c`).
+namespace captions.translator
+
+pub struct Done {
+    pub job: captions.transcript.Job
+    pub text: str
+    pub problem: Problem
+}
+
+@derive(Copy, Eq, Show)
+pub enum Problem { None, NoTranslator, NoLanguage }
+
+priv fn code(l: captions.language.Language) -> str { match l { .English => "en", .Norwegian => "nb" } }
+
+/// Runs until `jobs` is closed.
+pub fn run(jobs: std.sync.Channel<captions.transcript.Job>, done: std.sync.Channel<Done>) needs { captions.engine.Native } {
+    let raw: Vec<u8> = Vec.filled(8192, 0)
+    loop {
+        let j = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        let n = captions.engine.Native.translate(code(j.from), code(j.to), j.source, mut raw)
+        let text = if n > 0 { raw[0..n.to_u64()].to_str() ?? "" } else { "" }
+        let problem = match n { -1 => Problem.NoTranslator, -2 => Problem.NoLanguage, _ => Problem.None }
+        // One sentence it could not manage is better shown as it was said than left out.
+        if text.is_empty() { text = j.source.clone() }
+        if n > 0 && j.to is .Norwegian { text = captions.norwegian.church(j.source, text) }
+        let _ = done.try_send(Done { job: move j, text: move text, problem })
+    }
+}

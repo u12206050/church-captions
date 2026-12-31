@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Live captions</title>
+<style>
+  :root { --bg:#14161a; --panel:#20242b; --text:#f4f3ee; --quiet:#b9bec8; --accent:#8ccbff; --line:#3d444f; --mark:#1f4a6e; --onmark:#fff; --size:28px; color-scheme:dark }
+  [data-look=light] { --bg:#fcfbf7; --panel:#f0eee6; --text:#14161a; --quiet:#474c55; --accent:#0b4f94; --line:#bdb9ac; --mark:#ffe08a; --onmark:#14161a; color-scheme:light }
+  [data-look=yellow] { --bg:#000; --panel:#000; --text:#ffeb3b; --quiet:#ffeb3b; --accent:#ffeb3b; --line:#ffeb3b; --mark:#ffeb3b; --onmark:#000 }
+  * { box-sizing:border-box; margin:0 }
+  html, body { height:100% }
+  body { background:var(--bg); color:var(--text); font:18px/1.45 system-ui, sans-serif; display:grid; grid-template:auto minmax(0,1fr) auto auto / minmax(0,1fr) }
+  header { padding-top:env(safe-area-inset-top); border-bottom:1px solid var(--line) }
+  #state { padding:8px 16px; color:var(--quiet); font-size:16px }
+  #backup { display:block; margin:8px 16px 12px; padding:14px 16px; border-radius:10px; background:var(--accent); color:var(--bg); font-weight:700; text-align:center }
+  :is(#state[data-s=lost], #state[data-s=away], #state[data-s=paused]) { background:var(--mark); color:var(--onmark); font-weight:700 }
+  #hold { position:relative; min-height:0 }
+  #text { height:100%; overflow-y:auto; padding:16px; font-size:min(var(--size), 15vw); line-height:1.4; overflow-wrap:break-word; hyphens:auto }
+  #text p { max-width:34em; margin:0 auto .7em }
+  #text p[data-who]::before { content:attr(data-who); display:block; color:var(--accent); font-size:max(.62em,16px); font-weight:700 }
+  /* The newest words stay at the bottom, where the eye already is. */
+  [data-layout=latest] #text { display:flex; flex-direction:column; font-size:min(calc(var(--size)*1.35), 15vw); font-weight:600; line-height:1.3 }
+  [data-layout=latest] #text p { margin:0 0 .5em; max-width:none }
+  [data-layout=latest] #text p:first-child { margin-top:auto }
+  #back { position:absolute; left:50%; bottom:12px; translate:-50% 0; background:var(--accent); color:var(--bg); border:0; font-weight:700; padding:0 22px }
+  #verse { border-top:2px solid var(--line); background:var(--panel); padding:0 16px; max-height:34vh; overflow-y:auto; font-size:clamp(17px, calc(var(--size)*.8), min(40px, 9vw)); scroll-padding-top:62px }
+  #verse h2 { position:sticky; top:0; background:var(--panel); font-size:1em }
+  #verse h2 button { display:flex; justify-content:space-between; align-items:center; width:100%; border:0; padding:0; color:var(--accent); font-size:clamp(18px, 1em, 26px); font-weight:700 }
+  #verse h2 button::after { content:'Hide'; color:var(--quiet); font-weight:400; font-size:17px }
+  #verse h2 [aria-expanded=false]::after { content:'Show' }
+  :lang(nb) #verse h2 button::after { content:'Skjul' }
+  :lang(nb) #verse h2 [aria-expanded=false]::after { content:'Vis' }
+  #verse li { list-style:none; padding:.15em .4em; margin:0 -.4em; border-radius:6px; color:var(--quiet) }
+  #verse li.now { color:var(--text); font-weight:700 }
+  #verse li.read { background:var(--mark); color:var(--onmark) }
+  #verse ul { padding:0 0 10px }
+  nav { display:flex; gap:8px; padding:8px 10px calc(8px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); background:var(--bg) }
+  button { font:inherit; font-size:17px; min-height:54px; border-radius:10px; border:1.5px solid var(--line); background:var(--panel); color:var(--text); cursor:pointer; padding:0 8px }
+  nav button { flex:1 }
+  button:focus-visible { outline:3px solid var(--accent); outline-offset:2px }
+  [hidden] { display:none !important }
+  @media (min-width:900px) {
+    body { grid-template:auto minmax(0,1fr) auto / minmax(0,1fr) minmax(300px,30%) }
+    header, nav { grid-column:1/-1 }
+    #verse { grid-area:2/2; max-height:none; border-top:0; border-left:2px solid var(--line) }
+    #hold:has(+ #verse[hidden]) { grid-column:1/-1 }
+    nav button { flex:0 1 190px }
+  }
+</style>
+</head>
+<body>
+  <header><div id="state" role="status"></div><a id="backup" hidden></a></header>
+  <div id="hold"><main id="text" tabindex="0"></main><button id="back" hidden></button></div>
+  <section id="verse" hidden><h2><button id="fold"></button></h2><ul></ul></section>
+  <nav>
+    <button id="smaller">A−</button>
+    <button id="bigger"><b>A+</b></button>
+    <button id="layout"></button>
+    <button id="look"></button>
+  </nav>
+<script>
+'use strict'
+const $ = id => document.getElementById(id), root = document.documentElement
+const SIZES = [18, 22, 28, 34, 42, 52, 64, 80], LOOKS = ['dark', 'light', 'yellow'], SENTENCES = 3
+const keep = { get: (k, d) => { try { return localStorage.getItem(k) ?? d } catch { return d } }, set: (k, v) => { try { localStorage.setItem(k, v) } catch {} } }
+
+let size = Math.min(Math.max(+keep.get('size', 2), 0), SIZES.length - 1), layout = keep.get('layout', 'all'), look = keep.get('look', 'dark'), open = keep.get('verse', '1') === '1'
+let paras = new Map(), count = 0, verse = null, status = 'waiting', following = true, backup = ''
+
+// The page speaks the language the captions are shown in, and the phone's own until it knows.
+let lang = /^(nb|nn|no)\b/.test(navigator.language) ? 'no' : 'en'
+const t = (english, norwegian) => lang === 'no' ? norwegian : english
+const SAID = {
+  waiting: ['Connected. Waiting for someone to speak.', 'Tilkoblet. Venter på at noen snakker.'], live: ['Live', 'Direkte'],
+  interpreter: ['Live. Waiting for the interpreter…', 'Direkte. Venter på tolken…'], paused: ['The captions are paused.', 'Tekstingen har pause.'],
+  ended: ['The captions have ended.', 'Tekstingen er slutt.'], away: ['Nothing is being shared right now.', 'Ingenting blir delt akkurat nå.'],
+  lost: ['Connection lost. Trying again…', 'Mistet forbindelsen. Prøver igjen…'], '': ['Connecting…', 'Kobler til…'],
+}
+function speak() {
+  root.lang = lang === 'no' ? 'nb' : 'en'
+  document.title = t('Live captions', 'Direkte teksting')
+  $('backup').textContent = t('In the church? Open the page over the church Wi-Fi', 'Er du i kirken? Åpne siden på trådløsnettet der')
+  $('back').textContent = t('Back to live', 'Til det nyeste')
+  $('look').textContent = t('Colours', 'Farger')
+  for (const [id, text] of [['text', t('What is being said', 'Det som blir sagt')], ['verse', t('Bible verse', 'Bibelvers')], ['smaller', t('Smaller text', 'Mindre tekst')], ['bigger', t('Larger text', 'Større tekst')]]) $(id).ariaLabel = text
+  $('state').textContent = SAID[$('state').dataset.s ?? ''][lang === 'no' ? 1 : 0]
+}
+
+function dress() {
+  root.style.setProperty('--size', SIZES[size] + 'px')
+  root.dataset.layout = layout; root.dataset.look = look
+  $('smaller').disabled = size === 0; $('bigger').disabled = size === SIZES.length - 1
+  $('layout').textContent = layout === 'all' ? t('Latest', 'Siste') : t('All', 'Alt')
+  $('layout').ariaLabel = layout === 'all' ? t('Latest: show only the last sentences', 'Siste: vis bare de siste setningene') : t('All: show all the text', 'Alt: vis hele teksten')
+  draw(); drawVerse()
+}
+function choose(k, v) { keep.set(k, v); following = true; dress() }
+$('smaller').onclick = () => choose('size', size = Math.max(size - 1, 0))
+$('bigger').onclick = () => choose('size', size = Math.min(size + 1, SIZES.length - 1))
+$('layout').onclick = () => choose('layout', layout = layout === 'all' ? 'latest' : 'all')
+$('look').onclick = () => choose('look', look = LOOKS[(LOOKS.indexOf(look) + 1) % LOOKS.length])
+
+$('fold').onclick = () => choose('verse', (open = !open) ? '1' : '0')
+
+// --- text ---
+/** The last few sentences, as [paragraph, text] pairs. */
+function latest(list) {
+  const out = []
+  let left = SENTENCES
+  for (let j = list.length - 1; j >= 0 && left > 0; j--) {
+    const s = list[j].t.match(/[^.!?]+(?:[.!?]+["”’]?|$)\s*/g) ?? []
+    const last = s.slice(-left)
+    if (last.length) out.unshift({ ...list[j], t: last.join('').trim() })
+    left -= last.length
+  }
+  return out
+}
+function draw() {
+  const box = $('text'), every = [...paras.values()].filter(p => p.t).sort((a, b) => a.i - b.i), list = layout === 'all' ? every : latest(every)
+  list.forEach((p, j) => {
+    const el = box.children[j] ?? box.appendChild(document.createElement('p'))
+    if (el.textContent !== p.t) el.textContent = p.t
+    if (p.w && (p.h || j === 0)) el.dataset.who = p.w; else delete el.dataset.who
+  })
+  while (box.children.length > list.length) box.lastChild.remove()
+  if (box.scrollHeight <= box.clientHeight) following = true
+  if (following) box.scrollTop = box.scrollHeight
+  $('back').hidden = following
+}
+function drawVerse() {
+  $('verse').hidden = !verse
+  if (!verse) return
+  $('fold').textContent = verse.label
+  $('fold').setAttribute('aria-expanded', open); $('verse').querySelector('ul').hidden = !open
+  $('verse').querySelector('ul').replaceChildren(...verse.lines.map(l => {
+    const li = document.createElement('li')
+    li.classList.toggle('read', l.read); li.classList.toggle('now', !!l.now); li.textContent = l.n + '  ' + l.text
+    return li
+  }))
+  settle()
+}
+/** Brings the verse of now and the newest words into view. */
+function settle() {
+  const now = $('verse').querySelector('.now')
+  if (now) $('verse').scrollTop = now.offsetTop - $('verse').offsetTop - $('fold').offsetHeight
+  if (following) $('text').scrollTop = $('text').scrollHeight
+}
+addEventListener('resize', settle)
+let trouble = 0
+function say(s) {
+  $('state').dataset.s = s
+  const text = SAID[s]?.[lang === 'no' ? 1 : 0] ?? ''
+  if ($('state').textContent !== text) $('state').textContent = text
+  trouble = s === 'lost' || (s === 'away' && count) ? trouble || Date.now() : 0
+  offer()
+}
+/** The church computer serves this page on the church Wi-Fi as well, for when the internet fails. */
+function offer() { $('backup').hidden = !(backup && trouble && Date.now() - trouble > 8000 && location.origin !== new URL(backup).origin) }
+
+function take(m) {
+  if (m.all) { paras = new Map(); verse = null }
+  const first = paras.size ? Math.min(...paras.keys()) : 0
+  for (const p of m.p ?? []) {
+    const old = paras.get(p.i)
+    // A change to something said before this reader arrived.
+    if (!old && (p.k || p.i < first && !m.all)) continue
+    paras.set(p.i, { i: p.i, w: p.w, h: p.h, t: (old?.t ?? '').slice(0, p.k) + p.t })
+  }
+  if (m.n !== undefined) { count = m.n; for (const i of paras.keys()) if (i >= count) paras.delete(i) }
+  if (m.s) status = m.s
+  if (m.l && m.l !== lang) { lang = m.l; speak(); dress() }
+  if (m.b !== undefined && /^http:\/\/[\d.]+:\d+\/[a-z2-9]+$/.test(m.b)) $('backup').href = backup = m.b
+  say(status)
+  if (m.p || m.all || m.n !== undefined) draw()
+  if (m.v !== undefined) { verse = m.v; drawVerse() }
+}
+// Reading back: stop following until the reader returns to the end.
+let own = 0
+$('text').addEventListener('scroll', () => {
+  const b = $('text'), end = b.scrollHeight - b.scrollTop - b.clientHeight < 60
+  if (end !== following && (end || performance.now() < own)) { following = end; $('back').hidden = end }
+})
+for (const e of ['touchmove', 'wheel', 'keydown', 'pointerdown']) $('text').addEventListener(e, () => { own = performance.now() + 1500 }, { passive: true })
+$('back').onclick = () => { following = true; draw() }
+
+// --- connection ---
+let ws, heard = 0, tries = 0
+function connect() {
+  ws = new WebSocket(location.href.replace(/^http/, 'ws').replace(/[?#].*|\/$/g, '') + '/live')
+  const mine = ws
+  heard = Date.now()
+  ws.onmessage = e => { heard = Date.now(); tries = 0; if (e.data !== 'pong') take(JSON.parse(e.data)); else if (trouble && status !== 'away') say(status) }
+  ws.onclose = () => { if (mine !== ws) return; if (status !== 'ended') say('lost'); setTimeout(connect, Math.min(1000 * 2 ** tries++, 10000) * (0.5 + Math.random())) }
+}
+function check() {
+  offer()
+  const quiet = Date.now() - heard
+  if (quiet > 40000 && ws.readyState < 2) { const old = ws; if (status !== 'ended') say('lost'); connect(); old.close() }
+  else if (quiet > 15000 && ws.readyState === 1) ws.send('ping')
+}
+setInterval(check, 5000)
+
+// The screen stays on while this page is open, where the browser allows it (only on https addresses).
+let lock
+async function stayOn() { try { lock = await navigator.wakeLock?.request('screen') } catch {} }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { stayOn(); check() } })
+document.addEventListener('click', () => { if (!lock || lock.released) stayOn() })
+stayOn(); speak(); dress(); connect()
+</script>
+</body>
+</html>

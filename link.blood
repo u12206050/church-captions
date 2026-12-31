@@ -1,0 +1,247 @@
+/// Carries the captions to people's phones: over the online relay or a tunnel, and on the church Wi-Fi.
+/// Called from the window's loop, so nothing here waits for the network.
+namespace captions.link
+
+pub extern service Net {
+    fn open(url: [u8], key: [u8]) = "cc_link_open"
+    fn state() -> i32 = "cc_link_state"
+    fn send(text: [u8]) -> i32 = "cc_link_send"
+    fn next(mut out: [u8]) -> i64 = "cc_link_next"
+    fn close(wait_ms: i32) = "cc_link_close"
+    fn stay_awake(on: i32) = "cc_stay_awake"
+    fn local_start(code: [u8], page: [u8]) -> i32 = "cc_local_start"
+    fn local_tell(change: [u8], whole: [u8]) = "cc_local_tell"
+    fn local_viewers(tunnel: i32) -> i32 = "cc_local_viewers"
+    fn local_inner() -> i32 = "cc_local_inner"
+    fn local_stop() = "cc_local_stop"
+    fn local_address(mut out: [u8]) -> u64 = "cc_local_address"
+    fn tunnel_tool(mut out: [u8]) -> u64 = "cc_tunnel_tool"
+    fn tunnel_start(tool: [u8], port: i32) -> i32 = "cc_tunnel_start"
+    fn tunnel_read(mut out: [u8]) -> i64 = "cc_tunnel_read"
+    fn tunnel_stop() = "cc_tunnel_stop"
+}
+
+/// Times are in milliseconds.
+pub struct Link {
+    /// The port of the page on the church Wi-Fi, -1 when it could not start.
+    port: i32 = -1
+    /// Failed tries to reach the relay in a row, and when to try again.
+    tries: u64 = 0
+    again: u64 = 0
+    /// When the relay was last told something, and last said something.
+    sent: u64 = 0
+    heard: u64 = 0
+    /// The relay needs everything, not only what changed.
+    whole: bool = false
+    looked: u64 = 0
+    next: u64 = 0
+    /// Another cloudflared than the one installed, for trying things out.
+    pub tool: str = ""
+    pub said: Said = Said {}
+}
+
+/// What cloudflared has said so far about its tunnel.
+pub struct Said {
+    /// The end of what it said, up to a line that is not complete yet.
+    rest: str = ""
+    pub at: str = ""
+    /// Whether the tunnel is connected, and when that, or else the address, was said.
+    pub connected: bool = false
+    pub since: u64 = 0
+}
+
+/// News goes out this often at most.
+const EVERY: u64 = 100
+/// The relay hears from us at least this often, and is given up after `SILENT` without an answer.
+const PING: u64 = 20000
+const SILENT: u64 = 50000
+/// A new address is shown this long after the tunnel is connected. In a real try it came to exist after
+/// 3 seconds. A phone that asks sooner is told that there is no such address, and the church Wi-Fi may
+/// remember that for everybody, for a minute.
+const SETTLES: u64 = 10000
+/// If cloudflared puts "connected" in other words one day, its address is shown after this.
+const SURELY: u64 = 20000
+
+/// Starts sharing what is said from now on. `page` is what the church Wi-Fi serves.
+pub fn Link.start(mut l: Link, mut a: captions.app.App, page: str, now: u64) needs { Net } {
+    l.stop(mut a)
+    l = Link { port: if page.is_empty() { -1 } else { Net.local_start(a.share.code, page) }, tool: l.tool.clone() }
+    a.share.begin(a.session)
+    Net.stay_awake(1)
+    l.connect(mut a.share, now)
+}
+
+pub fn Link.stop(mut _l: Link, mut a: captions.app.App) needs { Net } {
+    if !a.share.on { return }
+    let end = "{\"s\":\"ended\"}"
+    Net.local_tell(end, "{\"all\":true,\"s\":\"ended\"}")
+    let _ = Net.send(end)
+    Net.close(800)
+    Net.local_stop()
+    Net.tunnel_stop()
+    Net.stay_awake(0)
+    a.share.on = false
+    a.share.paused = false
+    a.share.online = .Off
+    a.share.tunnel = ""
+    a.share.moved = false
+    a.share.online_readers = 0
+    a.share.church_readers = 0
+}
+
+/// Connects to the relay, dropping the connection there was.
+pub fn Link.connect(mut l: Link, mut s: captions.share.Share, now: u64) needs { Net } {
+    s.online_readers = 0
+    if s.by_tunnel() { l.dig(mut s, now); return }
+    if s.relay.at.is_empty() { s.online = .Off; return }
+    // "https" becomes "wss".
+    Net.open("ws${s.relay.at[4..s.relay.at.len()]}/${s.code}/send", s.relay.key)
+    s.online = .Connecting
+    l.heard = now
+}
+
+/// Brings readers up to date. True when something on screen changed.
+pub fn Link.tick(mut l: Link, mut a: captions.app.App, now: u64) -> bool needs { Net } {
+    if now < l.next { return false }
+    l.next = now + EVERY
+    if !a.share.on { return l.look_for_tool(mut a, now) }
+    let before = (a.share.online, a.share.readers(), a.share.church.clone(), a.share.tunnel.clone())
+    if now >= l.looked {
+        l.looked = now + 3000
+        let raw: [u8; 32] = [0; 32]
+        let n = Net.local_address(mut raw)
+        let ip = raw[0..n].to_str() ?? ""
+        a.share.church = if ip.is_empty() || l.port < 0 { "" } else { "http://$ip:${l.port}/${a.share.code}" }
+    }
+    let status = if a.waiting() { "interpreter" } else if a.status is .Listening { "live" } else { "waiting" }
+    let news = a.share.news(a.session, a.translation(), captions.view.naming_people(a), status)
+    if !news.is_empty() { Net.local_tell(news, a.share.whole()) }
+    a.share.church_readers = Net.local_viewers(0).to_u64()
+    if a.share.by_tunnel() { a.share.online_readers = Net.local_viewers(1).to_u64(); l.listen(mut a.share, now) } else { l.online(mut a.share, news, now) }
+    if a.share.moved && before.3.is_empty() && !a.share.tunnel.is_empty() { a.say(a.t("The internet link is new. Please send it again.", "Internettlenken er ny. Send den på nytt."), now) }
+    before.0 != a.share.online || before.1 != a.share.readers() || before.2 != a.share.church || before.3 != a.share.tunnel
+}
+
+/// Whether cloudflared is there, which the sheet says before sharing starts.
+priv fn Link.look_for_tool(mut l: Link, mut a: captions.app.App, now: u64) -> bool needs { Net } {
+    if !(a.sheet is .Share) || now < l.looked { return false }
+    l.looked = now + 3000
+    let raw: [u8; 1024] = [0; 1024]
+    let n = Net.tunnel_tool(mut raw)
+    let tool = if l.tool.is_empty() { (raw[0..n].to_str() ?? "").clone() } else { l.tool.clone() }
+    if tool == a.share.tool { return false }
+    a.share.tool = move tool
+    true
+}
+
+/// Opens a tunnel, dropping the one there was.
+priv fn Link.dig(mut l: Link, mut s: captions.share.Share, now: u64) needs { Net } {
+    l.said = Said {}
+    let ok = Net.tunnel_start(s.tool, Net.local_inner()) == 0
+    if !ok { l.fell_in(mut s, now) } else if s.online is .Off { s.online = .Connecting }
+}
+
+/// The tunnel is gone. Its address goes with it, and the next one gets another.
+priv fn Link.fell_in(mut l: Link, mut s: captions.share.Share, now: u64) needs { Net } {
+    Net.tunnel_stop()
+    if !s.tunnel.is_empty() { s.moved = true }
+    s.tunnel = ""
+    s.online = .Lost
+    // 5, 10, 20 seconds and so on, up to a minute.
+    l.again = now + std.num.min(5000 << std.num.min(l.tries, 4), 60000)
+    l.tries += 1
+}
+
+/// Follows what cloudflared says. It mends a broken line by itself, and keeps the address then.
+priv fn Link.listen(mut l: Link, mut s: captions.share.Share, now: u64) needs { Net } {
+    if l.again > 0 {
+        if now >= l.again { l.again = 0; l.dig(mut s, now) }
+        return
+    }
+    let raw: [u8; 2048] = [0; 2048]
+    loop {
+        let n = Net.tunnel_read(mut raw)
+        if n == -2 { l.fell_in(mut s, now); return }
+        if n < 0 { break }
+        l.said.hear(raw[0..n.to_u64()].to_str() ?? "", now)
+    }
+    if l.said.works(now) {
+        s.tunnel = l.said.at.clone()
+        s.online = .Up
+        l.tries = 0
+    } else if s.online is .Up { s.online = .Lost }
+}
+
+pub fn Said.hear(mut t: Said, text: str, now: u64) {
+    t.rest.push(text)
+    loop {
+        let end = t.rest.find("\n") ?? std.u64.MAX
+        if end == std.u64.MAX { break }
+        let line = t.rest[0..end].clone()
+        t.rest = t.rest[end + 1..t.rest.len()].clone()
+        if t.at.is_empty() { if address_in(line) is .Some(x) { t.at = move x; t.since = now } }
+        if line.contains("Registered tunnel connection") { t.connected = true; t.since = now }
+        else if line.contains("Unregistered tunnel connection") || line.contains("Retrying connection") || line.contains("Connection terminated") { t.connected = false; t.since = std.u64.MAX - SURELY }
+    }
+    if t.rest.len() > 8000 { t.rest = "" }
+}
+
+pub fn Said.works(t: Said, now: u64) -> bool {
+    !t.at.is_empty() && now >= t.since + if t.connected { SETTLES } else { SURELY }
+}
+
+/// "https://four-random-words.trycloudflare.com" in a line of cloudflared's.
+fn address_in(line: str) -> Option<str> {
+    let from: u64 = 0
+    loop {
+        let i = line[from..line.len()].find("https://") ?? std.u64.MAX
+        if i == std.u64.MAX { return .None }
+        let start = from + i
+        let end = start + 8
+        while end < line.len() {
+            let c = line.byte(end)
+            if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') { break }
+            end += 1
+        }
+        let at = line[start..end]
+        // Its own errors name api.trycloudflare.com.
+        if at.ends_with(".trycloudflare.com") && at != "https://api.trycloudflare.com" { return .Some(at.clone()) }
+        from = end
+    }
+}
+
+priv fn Link.online(mut l: Link, mut s: captions.share.Share, news: str, now: u64) needs { Net } {
+    match s.online {
+        .Off => return
+        .Replaced => return
+        .Lost => { if now >= l.again { l.connect(mut s, now) }; return }
+        .Refused => { if now >= l.again { l.connect(mut s, now) }; return }
+        _ => {}
+    }
+    let raw: [u8; 1024] = [0; 1024]
+    loop {
+        let n = Net.next(mut raw)
+        if n < 0 { break }
+        l.heard = now
+        let said = raw[0..n.to_u64()].to_str() ?? ""
+        let count = "{\"viewers\":"
+        if said.starts_with(count) && said.ends_with("}") { s.online_readers = std.num.parse_u64(said[count.len()..said.len() - 1]) ?? s.online_readers }
+        else if said.contains("\"want\"") { l.whole = true }
+    }
+    let state = Net.state()
+    if state == 2 {
+        if !(s.online is .Up) { s.online = .Up; l.tries = 0; l.whole = true; l.heard = now }
+        let ok = true
+        if l.whole { ok = Net.send(s.whole()) == 0; l.whole = !ok; l.sent = now }
+        else if !news.is_empty() { ok = Net.send(news) == 0; l.sent = now }
+        else if now - l.sent > PING { ok = Net.send("ping") == 0; l.sent = now }
+        if ok && now - l.heard <= SILENT { return }
+    } else if state == 1 && now - l.heard <= SILENT { return }
+    // The line is gone, or as good as gone.
+    Net.close(0)
+    s.online_readers = 0
+    s.online = match state { 4 => .Replaced, 5 => .Refused, _ => .Lost }
+    // 1, 2, 4 seconds and so on, up to half a minute. A wrong key will not come right by itself.
+    l.again = now + if state == 5 { 60000 } else { std.num.min(1000 << std.num.min(l.tries, 5), 30000) }
+    l.tries += 1
+}

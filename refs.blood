@@ -1,0 +1,720 @@
+/// Finds spoken references: "John 3:16", "First Corinthians thirteen, verses four to seven", "the
+/// last verse in John 21", "what Luke said in the second chapter, verse 3", and, once a chapter is
+/// open, just "verse nine" or "the next chapter".
+namespace captions.refs
+
+/// How a reference is written down.
+@derive(Copy, Eq, Show)
+priv enum Form {
+    /// As printed: "John 1:16".
+    Printed
+    /// In the speaker's words, with only the place as printed: "the last verse in John 21".
+    Phrase
+    AsSaid
+}
+
+pub struct Found {
+    pub book: u64
+    pub chapter: u64
+    /// First and last verse; `first` is 0 when only the chapter was named.
+    pub first: u64
+    pub last: u64
+    /// Where it stands in the text.
+    pub from: u64
+    pub to: u64
+    /// Where the book's name stands, without the "First" of "First John"; both 0 when no book
+    /// was named.
+    name_from: u64
+    name_to: u64
+    /// The 1 of "First John", or 0.
+    ordinal: u64
+    /// "Chapter" was said.
+    chapter_said: bool
+    form: Form
+    /// Where the book begins, with its number.
+    lead: u64
+    /// Where a word stands that was probably "verse" misheard, such as "the last scene in John 21".
+    pub doubt: Option<u64>
+    /// Only where to turn to, such as "the next chapter" or "the end of Romans": the verse may still be
+    /// named.
+    pub turn: bool
+}
+
+/// A reference as it is being read, in word positions.
+@derive(Copy)
+priv struct Hit {
+    book: u64
+    chapter: u64
+    first: u64 = 0
+    last: u64 = 0
+    end: u64
+    ordinal: u64 = 0
+    name: u64 = 0
+    name_end: u64 = 0
+    chapter_said: bool = false
+    form: Form = Form.Printed
+    lead: u64 = 0
+    doubt: Option<u64> = .None
+    /// Counted from the chapter that was open.
+    stepped: bool = false
+    /// "The beginning" or "the end".
+    turn: bool = false
+}
+
+/// How many words a chapter can stand from what it leans on: a book named before it, or the same
+/// "next chapter" said twice.
+pub const REACH: u64 = 15
+
+/// The chapter being read, which "verse nine" on its own refers to.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub book: u64
+    pub chapter: u64
+}
+
+/// Lower-case names for each book, without the leading number of "1 Samuel".
+const NAMES: [(str, u64); 79] = [
+    ("genesis", 0), ("exodus", 1), ("leviticus", 2), ("numbers", 3), ("deuteronomy", 4), ("joshua", 5),
+    ("judges", 6), ("ruth", 7), ("samuel", 8), ("kings", 10), ("chronicles", 12), ("ezra", 14),
+    ("nehemiah", 15), ("esther", 16), ("job", 17), ("psalm", 18), ("psalms", 18), ("proverbs", 19),
+    ("proverb", 19), ("ecclesiastes", 20), ("song", 21), ("songs", 21), ("isaiah", 22), ("jeremiah", 23),
+    ("lamentations", 24), ("ezekiel", 25), ("daniel", 26), ("hosea", 27), ("joel", 28), ("amos", 29),
+    ("obadiah", 30), ("jonah", 31), ("micah", 32), ("nahum", 33), ("habakkuk", 34), ("habakuk", 34),
+    ("zephaniah", 35), ("haggai", 36), ("zechariah", 37), ("zachariah", 37), ("malachi", 38),
+    ("matthew", 39), ("mark", 40), ("luke", 41), ("john", 42), ("acts", 43), ("romans", 44),
+    ("corinthians", 45), ("corinthian", 45), ("galatians", 47), ("ephesians", 48), ("philippians", 49),
+    ("phillipians", 49), ("colossians", 50), ("thessalonians", 51), ("timothy", 53), ("titus", 55),
+    ("philemon", 56), ("hebrews", 57), ("james", 58), ("peter", 59), ("jude", 64), ("revelation", 65),
+    ("revelations", 65), ("gen", 0), ("exod", 1), ("deut", 4), ("ps", 18), ("prov", 19), ("eccl", 20),
+    ("isa", 22), ("jer", 23), ("ezek", 25), ("matt", 39), ("rom", 44), ("cor", 45), ("eph", 48),
+    ("phil", 49), ("heb", 57),
+]
+
+/// Books that come in numbered sets, and how many there are.
+priv fn set_size(book: u64) -> u64 {
+    match book { 8 | 10 | 12 | 45 | 51 | 53 | 59 => 2, 42 => 3, _ => 0 }
+}
+
+priv fn ordinal(w: str) -> u64 {
+    match w {
+        "1" | "1st" | "first" | "i" | "one" => 1
+        "2" | "2nd" | "second" | "ii" | "two" => 2
+        "3" | "3rd" | "third" | "iii" | "three" => 3
+        _ => 0
+    }
+}
+
+pub struct Word {
+    pub text: str
+    /// Punctuation directly after it, 0 when there is none.
+    pub mark: u8
+    /// It was written with a capital.
+    pub capital: bool = false
+    /// It is the name of this book, the second number being the 1 of "First John" or 0. Set for
+    /// Norwegian, where a name can be several words.
+    pub book: Option<(u64, u64)> = .None
+}
+
+/// Reads one number at `i`: digits, "sixteen", "twenty three", "one hundred and nineteen".
+priv fn number(words: [Word], i: u64) -> Option<(u64, u64)> {
+    if i >= words.len() { return .None }
+    let w = words[i].text
+    if captions.words.is_digit(w.byte(0)) {
+        let digits: u64 = 0
+        while digits < w.len() && captions.words.is_digit(w.byte(digits)) { digits += 1 }
+        // "16th" is a date, not a verse.
+        if digits != w.len() || digits > 3 { return .None }
+        return .Some((std.num.parse_u64(w) ?? 0, i + 1))
+    }
+    let at = i
+    if (w == "hundred" || w == "a" || w == "one") && at + 1 < words.len() && (w == "hundred" || words[at + 1].text == "hundred") {
+        at += if w == "hundred" { 1 } else { 2 }
+        if at < words.len() && words[at].text == "and" { at += 1 }
+        let .Some(rest) = small(words, at) else { return .Some((100, at)) }
+        return .Some((100 + rest.0, rest.1))
+    }
+    small(words, at)
+}
+
+priv fn small(words: [Word], i: u64) -> Option<(u64, u64)> {
+    if i >= words.len() { return .None }
+    let .Some(n) = captions.words.number_word(words[i].text) else { return .None }
+    if n >= 20 && i + 1 < words.len() && words[i].mark == 0 {
+        if captions.words.number_word(words[i + 1].text) is .Some(u) {
+            if u > 0 && u < 10 { return .Some((n + u, i + 2)) }
+        }
+    }
+    .Some((n, i + 1))
+}
+
+priv fn split(text: str, lang: captions.language.Language) -> (Vec<Word>, Vec<(u64, u64)>) {
+    let words: Vec<Word> = []
+    let at: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if !captions.words.in_word(text, i, lang) { i += 1; continue }
+        let start = i
+        while i < n && captions.words.in_word(text, i, lang) { i += 1 }
+        let w = captions.words.plain(text[start..i], lang)
+        if w.is_empty() { continue }
+        words.push(Word { text: move w, mark: if i < n && text.byte(i) != 32 { text.byte(i) } else { 0 }, capital: text.byte(start) >= 65 && text.byte(start) <= 90 })
+        at.push((start, i))
+    }
+    (words, at)
+}
+
+priv fn is_verse_word(w: str) -> bool { w == "verse" || w == "verses" || w == "v" || w == "vs" }
+priv fn is_to(w: str) -> bool { w == "to" || w == "through" || w == "until" || w == "till" }
+
+/// Reads ":16", "verse sixteen", "4 to 7" after a chapter. Returns first, last and where it ended.
+priv fn verses(words: [Word], i: u64, said_verse: bool) -> Option<(u64, u64, u64)> {
+    let .Some(a) = number(words, i) else { return .None }
+    let (first, at) = a
+    if first == 0 { return .None }
+    let dash = words[at - 1].mark == 45 || words[at - 1].mark == 226
+    // "Verses 6 and 7" is a passage, "verses 6 and 20" is two verses.
+    let both = said_verse && at < words.len() && words[at].text == "and"
+    let linked = at < words.len() && (is_to(words[at].text) || both)
+    if dash || linked {
+        let next = if dash { at } else { at + 1 }
+        // "From verse ten to verse seventeen".
+        if !dash && !both && next < words.len() && is_verse_word(words[next].text) { next += 1 }
+        if number(words, next) is .Some(b) {
+            if b.0 > first && b.0 - first < (if both { 2u64 } else { 80 }) { return .Some((first, b.0, b.1)) }
+        }
+    }
+    .Some((first, first, at))
+}
+
+/// Every reference in `text`, checked against the Bible so "Mark 40" is never one. Ranges are byte
+/// offsets into `text`. `read` holds chapters recognised by their words, each with the offset from
+/// which it counts: they are open for as long as none has been named.
+pub fn find(b: captions.bible.Bible, text: str, open: Option<Place>, read: Vec<(u64, Place)> = []) -> Vec<Found> { find_in(b, b.lang, text, open, read) }
+
+/// The same for words in a language that need not be the Bible's.
+pub fn find_in(b: captions.bible.Bible, lang: captions.language.Language, text: str, open: Option<Place>, read: Vec<(u64, Place)> = []) -> Vec<Found> {
+    let (words, at) = split(text, lang)
+    if lang is .Norwegian {
+        let (w, spots) = captions.norwegian.as_english(words, at)
+        words = move w
+        at = move spots
+    }
+    let out: Vec<Found> = []
+    let place = open
+    // Where the last reference ended, when it was to a whole chapter.
+    let chapter_end: u64 = std.u64.MAX - 2
+    // Where the last reference ended, and the last "next chapter" with nothing named since.
+    let since: u64 = 0
+    let stepped: Option<u64> = .None
+    let unnamed = open is .None
+    let i: u64 = 0
+    while i < words.len() {
+        if unnamed { for r in read { if r.0 <= at[i].0 { place = .Some(r.1) } } }
+        // "In the next chapter, yes, in the next chapter" is one step.
+        let again = if stepped is .Some(e) { i - e <= REACH } else { false }
+        let hit = named(b, words, i) ?? verse_first(b, words, i, place, since, again) ?? chapter_first(b, words, i, place, again) ?? chapter_alone(b, words, i, place, since, again) ?? follow_on(b, words, i, place, since, chapter_end) ?? { i += 1; continue }
+        since = hit.end
+        unnamed = false
+        stepped = if hit.stepped { .Some(hit.end) } else { .None }
+        chapter_end = if hit.first == 0 { hit.end } else { std.u64.MAX - 2 }
+        place = .Some(Place { book: hit.book, chapter: hit.chapter })
+        let (name_from, name_to) = if hit.name_end > 0 { (at[hit.name].0, at[hit.name_end - 1].1) } else { (0u64, 0u64) }
+        out.push(Found {
+            book: hit.book, chapter: hit.chapter, first: hit.first, last: hit.last
+            from: at[i].0, to: at[hit.end - 1].1
+            name_from, name_to, ordinal: hit.ordinal, chapter_said: hit.chapter_said
+            form: hit.form, lead: at[hit.lead].0
+            doubt: match hit.doubt { .Some(k) => .Some(at[k].0), .None => .None }
+            turn: hit.turn || (hit.stepped && hit.first == 0)
+        })
+        i = hit.end
+    }
+    out
+}
+
+/// A book's name at word `i`: the book, the 1 of "First John" or 0, and where the name itself
+/// begins and ends.
+priv fn book_at(words: [Word], i: u64) -> Option<(u64, u64, u64, u64)> {
+    if i >= words.len() { return .None }
+    if words[i].book is .Some(k) { return .Some((k.0, k.1, i, i + 1)) }
+    let n = if words[i].mark == 0 { ordinal(words[i].text) } else { 0 }
+    let at = i
+    if n > 0 && i + 1 < words.len() && book_named(words[i + 1].text) is .Some(set) {
+        if n > set_size(set) { return .None }
+        at = i + 1
+    } else {
+        n = 0
+    }
+    let .Some(book) = book_named(words[at].text) else { return .None }
+    if n > 0 {
+        book = if book == 42 { 60 + n } else { book + n - 1 }
+    } else if set_size(book) > 0 && book != 42 {
+        // "Corinthians" alone is not a book.
+        return .None
+    }
+    let j = at + 1
+    if book == 21 {
+        if j + 1 >= words.len() || !(words[j].text == "of") { return .None }
+        j += 2
+    }
+    .Some((book, n, at, j))
+}
+
+/// A reference that begins with its book, at word `i`.
+priv fn named(b: captions.bible.Bible, words: [Word], i: u64) -> Option<Hit> {
+    let (book, n, at, name_end) = book_at(words, i)?
+    let j = name_end
+    let chapter_said = j < words.len() && words[j].text == "chapter"
+    if chapter_said { j += 1 }
+    // One-chapter books are quoted by verse: "Jude 24".
+    if b.verses_in(book, 2) == 0 {
+        if j < words.len() && is_verse_word(words[j].text) { j += 1 }
+        let .Some(v) = verses(words, j, true) else { return .None }
+        if v.0 == 1 && j + 1 < words.len() && words[j].mark == 58 {
+            if verses(words, j + 1, true) is .Some(w) { v = w }
+        }
+        if v.1 > b.verses_in(book, 1) { return .None }
+        return .Some(Hit { book, chapter: 1, first: v.0, last: v.1, end: v.2, ordinal: n, name: at, name_end, chapter_said })
+    }
+    let .Some(c) = number(words, j) else { return .None }
+    let (chapter, k) = c
+    let count = b.verses_in(book, chapter)
+    if count == 0 {
+        // "John three sixteen" written down as "John 316".
+        let (c, v) = run_together(b, book, chapter)?
+        return .Some(Hit { book, chapter: c, first: v, last: v, end: k, ordinal: n, name: at, name_end, chapter_said })
+    }
+    let v = tail(words, k, count)
+    .Some(Hit { book, chapter, first: v.0, last: v.1, end: v.2, ordinal: n, name: at, name_end, chapter_said })
+}
+
+/// Three figures as a chapter and a verse. "Two thirty-eight" runs together far more easily than
+/// "twenty-three eight", so of two ways to read them the short chapter wins.
+priv fn run_together(b: captions.bible.Bible, book: u64, n: u64) -> Option<(u64, u64)> {
+    if n < 111 || n > 999 { return .None }
+    if n % 100 > 9 && n % 100 <= b.verses_in(book, n / 100) { return .Some((n / 100, n % 100)) }
+    if n % 10 > 0 && n % 10 <= b.verses_in(book, n / 10) { return .Some((n / 10, n % 10)) }
+    .None
+}
+
+/// The verses after a chapter, if they are said straight away: first, last and where they end.
+priv fn tail(words: [Word], k: u64, count: u64, bare: bool = true) -> (u64, u64, u64) {
+    let j = k
+    let said = false
+    while j < words.len() && j < k + 4 && (is_verse_word(words[j].text) || words[j].text == "and" || words[j].text == "from" || words[j].text == "at" || words[j].text == "beginning") {
+        if is_verse_word(words[j].text) { said = true }
+        j += 1
+    }
+    // "John 3 16" and "3:16", but not "Psalms 119, 120", nor "the second chapter 3 times".
+    let straight = bare && j == k && (words[k - 1].mark == 0 || words[k - 1].mark == 58)
+    if said || straight {
+        if verses(words, j, said) is .Some(v) {
+            if v.0 <= count { return (v.0, std.num.min(v.1, count), v.2) }
+        }
+    }
+    (0, 0, k)
+}
+
+/// Verses picked out before their chapter is named: "verse 16", "the last two verses".
+@derive(Copy)
+priv struct Pick {
+    first: u64
+    last: u64
+    /// Counted back from the end of the chapter.
+    from_end: bool = false
+    end: u64
+    numbered: bool = false
+    /// "The beginning" or "the end", without the word verse.
+    edge: bool = false
+    doubt: Option<u64> = .None
+}
+
+/// "The beginning of Luke 5" and "the end of Romans": whether it is the end, if it is either. In
+/// Norwegian the article is part of the word, so there it has a word of its own.
+priv fn edge(words: [Word], i: u64) -> Option<bool> {
+    match words[i].text { "#begin" => return .Some(false), "#end" => return .Some(true), _ => {} }
+    if i == 0 || !(words[i - 1].text == "the" || words[i - 1].text == "very") { return .None }
+    match words[i].text { "beginning" | "start" | "opening" => .Some(false), "end" => .Some(true), _ => .None }
+}
+
+/// Where "second last", "second to last" and "next to last" end.
+priv fn last_but_one(words: [Word], i: u64) -> Option<u64> {
+    let n = words.len()
+    if words[i].text == "penultimate" { return .Some(i + 1) }
+    if !(words[i].text == "second" || words[i].text == "next") { return .None }
+    if i + 1 < n && words[i + 1].text == "last" { return .Some(i + 2) }
+    if i + 2 < n && words[i + 1].text == "to" && words[i + 2].text == "last" { .Some(i + 3) } else { .None }
+}
+
+/// What "verse" has been heard as. Only believed between "last" or "first" and a chapter.
+priv fn like_verse(w: str) -> bool { match w { "scene" | "scenes" | "worse" | "versus" | "vers" | "versed" => true, _ => false } }
+
+/// "Second", "sixteenth" or "16th" as a number, or 0. "First" is left out: "the first two verses".
+priv fn nth(w: str) -> u64 {
+    match w {
+        "second" => return 2, "third" => return 3, "fifth" => return 5, "eighth" => return 8, "ninth" => return 9, "twelfth" => return 12
+        _ => {}
+    }
+    let n = w.len()
+    if n < 3 { return 0 }
+    if captions.words.is_digit(w.byte(0)) {
+        return match w[n - 2..n] { "st" | "nd" | "rd" | "th" => std.num.parse_u64(w[0..n - 2]) ?? 0, _ => 0 }
+    }
+    if n > 4 && w.ends_with("ieth") { return captions.words.number_word("${w[0..n - 4]}y") ?? 0 }
+    if w.ends_with("th") { captions.words.number_word(w[0..n - 2]) ?? 0 } else { 0 }
+}
+
+/// The same for one or two words, such as "twenty-third", and where it ends.
+priv fn nth_at(words: [Word], i: u64) -> Option<(u64, u64)> {
+    let w = words[i]
+    if i + 1 < words.len() && (w.mark == 0 || w.mark == 45) && captions.words.number_word(w.text) is .Some(tens) {
+        let n = if words[i + 1].text == "first" { 1 } else { nth(words[i + 1].text) }
+        if tens >= 20 && n > 0 && n < 10 && !captions.words.is_digit(words[i + 1].text.byte(0)) { return .Some((tens + n, i + 2)) }
+    }
+    let n = nth(w.text)
+    if n > 0 { .Some((n, i + 1)) } else { .None }
+}
+
+priv fn pick(words: [Word], i: u64) -> Option<Pick> {
+    if is_verse_word(words[i].text) {
+        let (first, last, end) = verses(words, i + 1, true)?
+        return .Some(Pick { first, last, end, numbered: true })
+    }
+    if edge(words, i) is .Some(from_end) { return .Some(Pick { first: 1, last: 1, from_end, end: i + 1, edge: true }) }
+    if last_but_one(words, i) is .Some(k) {
+        return if k < words.len() && is_verse_word(words[k].text) { .Some(Pick { first: 2, last: 2, from_end: true, end: k + 1 }) } else { .None }
+    }
+    let w = words[i].text
+    let from_end = w == "last" || w == "final"
+    let (n, j) = nth_at(words, i) ?? (0, i + 1)
+    if !from_end && w != "first" && n == 0 { return .None }
+    let many: u64 = 1
+    if n == 0 && number(words, j) is .Some(c) { many = c.0; j = c.1 }
+    if j >= words.len() || many == 0 { return .None }
+    let sure = is_verse_word(words[j].text)
+    // "Last seen in John 21" is "last verse" too, but "Peter was last seen in John 21" is not.
+    let opens = i == 0 || words[i - 1].text == "the" || words[i - 1].mark == 46 || words[i - 1].mark == 63 || words[i - 1].mark == 33
+    let like = like_verse(words[j].text) || (opens && words[j].text == "seen")
+    if !sure && (n > 0 || !like) { return .None }
+    let doubt: Option<u64> = if sure { .None } else { .Some(j) }
+    if n > 0 { return .Some(Pick { first: n, last: n, end: j + 1 }) }
+    .Some(Pick { first: if from_end { many } else { 1 }, last: if from_end { 1 } else { many }, from_end, end: j + 1, doubt })
+}
+
+/// The verses picked from a chapter of `count`.
+priv fn Pick.of(p: Pick, count: u64) -> Option<(u64, u64)> {
+    if p.from_end { return if p.first <= count { .Some((count - p.first + 1, count - p.last + 1)) } else { .None } }
+    if p.first == 0 || p.first > count { .None } else { .Some((p.first, std.num.min(p.last, count))) }
+}
+
+/// Past "of the gospel of", "in Paul's letter to the" and the like, to the book or chapter.
+priv fn past_of(words: [Word], i: u64) -> Option<u64> {
+    if i == 0 || i >= words.len() || words[i - 1].mark == 46 || words[i - 1].mark == 63 || words[i - 1].mark == 33 { return .None }
+    match words[i].text { "of" | "in" | "from" => {}, _ => return .None }
+    let j = i + 1
+    while j < words.len() && j < i + 8 {
+        match words[j].text {
+            "of" | "in" | "from" | "to" | "the" | "gospel" | "book" | "letter" | "epistle" | "according" | "saint" | "st" | "prophet" | "pauls" | "this" | "that" => j += 1
+            _ => break
+        }
+    }
+    if j < words.len() { .Some(j) } else { .None }
+}
+
+/// The chapter meant by "the first verse in Genesis" or "the last verse in Revelation", where
+/// the name of `book` ends before word `end` and no chapter follows.
+priv fn chapter_unsaid(b: captions.bible.Bible, words: [Word], p: Pick, book: u64, end: u64, open: Option<Place>) -> Option<u64> {
+    if p.numbered || (!p.from_end && p.first != 1) { return .None }
+    let name = words[end - 1]
+    // "The end of the job", and "the end of Job's life".
+    if p.edge && name.text != "psalm" {
+        if !name.capital { return .None }
+        if end < words.len() && name.mark != 46 && (words[end].text == "s" || words[end].text == "his") { return .None }
+    }
+    if name.mark == 0 {
+        // The chapter may be the next thing said, and "John Newton" wrote hymns.
+        if end >= words.len() || words[end].text == "chapter" || (words[end].capital && words[end].text != "i") { return .None }
+    }
+    // "The last verse of the psalm" is the end of the psalm being read.
+    if name.text == "psalm" {
+        let o = open?
+        return if o.book == book { .Some(o.chapter) } else { .None }
+    }
+    if name.text == "proverb" { return .None }
+    .Some(if p.from_end { last_chapter(b, book) } else { 1 })
+}
+
+/// "The last verse in John 21", "verse 16 of chapter 1", "the first two verses of Psalm 23", "the
+/// first verse in Genesis".
+priv fn verse_first(b: captions.bible.Bible, words: [Word], i: u64, open: Option<Place>, since: u64, again: bool) -> Option<Hit> {
+    let p = pick(words, i)?
+    let j = past_of(words, p.end)?
+    if book_at(words, j) is .Some(k) {
+        let (book, ordinal, name, name_end) = k
+        let c = name_end
+        if c < words.len() && words[c].text == "chapter" { c += 1 }
+        let (chapter, end): (u64, u64) = if b.verses_in(book, 2) == 0 { (1, name_end) } else {
+            number(words, c) ?? (chapter_unsaid(b, words, p, book, name_end, open)?, name_end)
+        }
+        let count = b.verses_in(book, chapter)
+        let (first, last) = p.of(count)?
+        if p.edge {
+            // "The end of Romans, verse 6". Where the chapter is said as well, it is read from the book on.
+            let v = tail(words, end, count, end > name_end)
+            if v.0 > 0 { return if end > name_end { .None } else { .Some(Hit { book, chapter, first: v.0, last: v.1, end: v.2, ordinal, name, name_end, form: .AsSaid, lead: j }) } }
+        }
+        // "Verse 16 of John 1" is John 1:16; "the last verse in John 21" is better as it was said.
+        let form = if p.numbered { Form.Printed } else if end == name_end { Form.AsSaid } else { Form.Phrase }
+        return .Some(Hit { book, chapter, first, last, end, ordinal, name, name_end, chapter_said: c > name_end, form, lead: j, doubt: p.doubt, turn: p.edge })
+    }
+    if chapter_first(b, words, j, open, again) is .Some(h) {
+        if p.edge && h.first > 0 { return .None }
+        let (first, last) = p.of(b.verses_in(h.book, h.chapter))?
+        return .Some(Hit { first, last, form: if p.numbered { Form.Printed } else { Form.AsSaid }, doubt: p.doubt, turn: p.edge, ..h })
+    }
+    // "The last scene of the chapter" may be just that.
+    if p.doubt is .Some(_) { return .None }
+    let (o, end, stepped): (Place, u64, bool) = if chapter_at(words, j) is .Some(c) { (c.in_book(b, words, j, open, since, again)?, c.end, c.step != 0) }
+        else if words[j].text == "chapter" { (open?, j + 1, false) } else { return .None }
+    let count = b.verses_in(o.book, o.chapter)
+    let (first, last) = p.of(count)?
+    if p.edge && tail(words, end, count, false).0 > 0 { return .None }
+    .Some(Hit { book: o.book, chapter: o.chapter, first, last, end, form: .AsSaid, lead: j, stepped, turn: p.edge })
+}
+
+/// A chapter without its book.
+@derive(Copy)
+priv struct Chapter {
+    number: u64 = 0
+    /// 1 for the next chapter, -1 for the previous one.
+    step: i64 = 0
+    end: u64
+    /// "The second chapter", which stays as it was said, not "chapter two".
+    worded: bool = true
+    /// "The 23rd psalm".
+    psalm: bool = false
+    /// "The last chapter of Romans".
+    last: bool = false
+}
+
+priv fn last_chapter(b: captions.bible.Bible, book: u64) -> u64 {
+    let n: u64 = 1
+    while b.verses_in(book, n + 1) > 0 { n += 1 }
+    n
+}
+
+/// "Chapter two", "second chapter" or "next chapter" at word `i`.
+priv fn chapter_at(words: [Word], i: u64) -> Option<Chapter> {
+    if words[i].text == "chapter" {
+        if i + 1 < words.len() && words[i].mark == 0 {
+            // "In the chapter after, verse 3", but not "the chapter after he died".
+            let step: i64 = match words[i + 1].text { "after" => 1, "before" => -1, _ => 0 }
+            let closed = words[i + 1].mark != 0 || (i + 2 < words.len() && (is_verse_word(words[i + 2].text) || words[i + 2].text == "read" || words[i + 2].text == "says"))
+            if step != 0 { return if closed { .Some(Chapter { step, end: i + 2 }) } else { .None } }
+        }
+        let (number, end) = number(words, i + 1)?
+        return .Some(Chapter { number, end, worded: false })
+    }
+    let (n, j) = nth_at(words, i) ?? (if words[i].text == "first" { 1u64 } else { 0 }, i + 1)
+    if j < words.len() && words[j].text == "psalm" && n > 0 { return .Some(Chapter { number: n, end: j + 1, psalm: true }) }
+    if j >= words.len() || words[j].text != "chapter" { return .None }
+    let step: i64 = match words[i].text { "next" | "following" => 1, "previous" | "preceding" => -1, _ => 0 }
+    let last = words[i].text == "last" || words[i].text == "final"
+    if n == 0 && step == 0 && !last { return .None }
+    // "Our next chapter" and "a second chapter in her life" are not in a Bible.
+    if i > 0 { match words[i - 1].text { "a" | "my" | "our" | "your" | "her" | "their" | "another" => return .None, _ => {} } }
+    .Some(Chapter { number: n, step, end: j + 1, last })
+}
+
+/// The chapter in the book it belongs to: the one just spoken of, or the open one.
+priv fn Chapter.in_book(c: Chapter, b: captions.bible.Bible, words: [Word], i: u64, open: Option<Place>, since: u64, again: bool) -> Option<Place> {
+    let told: Option<u64> = if c.psalm { .Some(18) } else { spoken_of(words, since, i, open) }
+    if c.step != 0 {
+        let o = open?
+        if told is .Some(t) { if t != o.book { return .None } }
+        let chapter = if again { o.chapter } else if c.step > 0 { o.chapter + 1 } else { o.chapter.saturating_sub(1) }
+        return if b.verses_in(o.book, chapter) > 0 { .Some(Place { book: o.book, chapter }) } else { .None }
+    }
+    // "The last chapter" on its own can also be the one before this.
+    if c.last { return .Some(Place { book: told?, chapter: last_chapter(b, told?) }) }
+    if told is .Some(book) { if b.verses_in(book, c.number) > 0 { return .Some(Place { book, chapter: c.number }) } }
+    let o = open?
+    if b.verses_in(o.book, c.number) > 0 { .Some(Place { book: o.book, chapter: c.number }) } else { .None }
+}
+
+/// The book spoken of in the words before a chapter at word `i`: "what Luke said about it in the
+/// second chapter". The last one counts.
+priv fn spoken_of(words: [Word], since: u64, i: u64, open: Option<Place>) -> Option<u64> {
+    let found: Option<u64> = .None
+    let k = std.num.max(since, i.saturating_sub(REACH))
+    while k < i {
+        let .Some(m) = book_at(words, k) else { k += 1; continue }
+        if m.3 <= i && is_meant(words, k, m, i, open) { found = .Some(m.0) }
+        k = m.3
+    }
+    found
+}
+
+priv fn tells(w: str) -> bool {
+    match w {
+        "said" | "says" | "say" | "saying" | "wrote" | "writes" | "write" | "tells" | "told" | "tell" | "records" | "recorded"
+        | "describes" | "described" | "explains" | "explained" | "mentions" | "mentioned" | "puts" | "put" | "speaks" | "spoke"
+        | "reports" | "reported" | "gives" | "gave" | "adds" | "continues" | "quotes" => true
+        _ => false
+    }
+}
+
+/// Whether the name `m` at word `k` is the book and not a person, a people or a common word.
+priv fn is_meant(words: [Word], k: u64, m: (u64, u64, u64, u64), i: u64, open: Option<Place>) -> bool {
+    let (book, ordinal, name, end) = m
+    if ordinal > 0 { return true }
+    if !words[name].capital { return false }
+    let before = if k > 0 { words[k - 1].text.clone() } else { "" }
+    // "In Luke", "the gospel according to Luke", "the prophet Joel".
+    let j = k
+    while j > 0 && k - j < 4 && words[j - 1].mark == 0 {
+        j -= 1
+        match words[j].text { "in" | "gospel" | "book" | "letter" | "epistle" | "prophet" | "according" => return true, "of" | "to" | "the" | "saint" | "st" => {}, _ => break }
+    }
+    match book {
+        // Genesis, Psalms, Revelation: nothing else is called that.
+        0 | 1 | 2 | 4 | 18 | 19 | 20 | 24 | 65 => return true
+        // "The Romans crucified him", but "Paul tells the Galatians" and "Romans says".
+        44 | 47 | 48 | 49 | 50 | 57 => return before != "the" || (k > 1 && (words[k - 2].text == "to" || tells(words[k - 2].text)))
+        _ => {}
+    }
+    match before { "and" | "of" | "to" | "with" | "by" | "from" | "for" => return false, _ => {} }
+    // "Luke, in the second chapter" and "Luke's second chapter".
+    let next = end
+    while next < i { match words[next].text { "in" | "the" | "his" | "s" | "very" => next += 1, _ => break } }
+    if next == i { return true }
+    if end < i && words[end].text == "s" { return end + 1 < i && (words[end + 1].text == "account" || words[end + 1].text == "gospel" || words[end + 1].text == "book" || words[end + 1].text == "letter") }
+    if !(end < i && (tells(words[end].text) || (end + 1 < i && words[end].mark == 0 && tells(words[end + 1].text)))) { return false }
+    // John wrote letters and Revelation too, and Luke wrote Acts.
+    let .Some(o) = open else { return true }
+    !((book == 42 && ((o.book >= 61 && o.book <= 63) || o.book == 65)) || (book == 41 && o.book == 43))
+}
+
+/// "Chapter three of John, verse sixteen", "the second chapter of Luke".
+priv fn chapter_first(b: captions.bible.Bible, words: [Word], i: u64, open: Option<Place>, again: bool) -> Option<Hit> {
+    let c = chapter_at(words, i)?
+    let j = past_of(words, c.end)?
+    let (book, ordinal, name, name_end) = book_at(words, j)?
+    let chapter = if c.last { last_chapter(b, book) } else { c.number }
+    if c.step != 0 {
+        let o = c.in_book(b, words, i, open, i, again)?
+        if o.book != book { return .None }
+        chapter = o.chapter
+    }
+    let count = b.verses_in(book, chapter)
+    if count == 0 { return .None }
+    let said = name_end < words.len() && is_verse_word(words[name_end].text)
+    if said && verses(words, name_end + 1, true) is .Some(v) {
+        if v.0 <= count { return .Some(Hit { book, chapter, first: v.0, last: std.num.min(v.1, count), end: v.2, ordinal, name, name_end, chapter_said: true, lead: j }) }
+    }
+    .Some(Hit { book, chapter, end: name_end, ordinal, name, name_end, chapter_said: true, form: .AsSaid, lead: j, stepped: c.step != 0 })
+}
+
+/// "Chapter four", "the second chapter, verse 3" or "the next chapter", in the book just spoken of
+/// or the open one.
+priv fn chapter_alone(b: captions.bible.Bible, words: [Word], i: u64, open: Option<Place>, since: u64, again: bool) -> Option<Hit> {
+    let c = chapter_at(words, i)?
+    if c.worded && words[c.end - 1].mark == 0 && c.end + 1 < words.len() {
+        // "The next chapter of his life", "the second chapter in our story".
+        let (w, x) = (words[c.end].text.clone(), words[c.end + 1].text.clone())
+        if w == "in" && !is_verse_word(x) { return .None }
+        if w == "of" && !(c.end + 2 < words.len() && (x == "the" || x == "this" || x == "that") && (words[c.end + 2].text == "gospel" || words[c.end + 2].text == "letter" || words[c.end + 2].text == "epistle")) { return .None }
+    }
+    let p = c.in_book(b, words, i, open, since, again)?
+    let v = tail(words, c.end, b.verses_in(p.book, p.chapter), !c.worded)
+    .Some(Hit { book: p.book, chapter: p.chapter, first: v.0, last: v.1, end: v.2, chapter_said: true, form: if c.worded { .AsSaid } else { .Printed }, stepped: c.step != 0 })
+}
+
+/// "verse nine" inside the open chapter, or "the last verse" straight after a chapter, which ended
+/// at word `chapter_end`.
+priv fn follow_on(b: captions.bible.Bible, words: [Word], i: u64, open: Option<Place>, since: u64, chapter_end: u64) -> Option<Hit> {
+    let .Some(p) = open else { return .None }
+    if i == chapter_end || (i == chapter_end + 1 && words[i - 1].text == "the") {
+        if pick(words, i) is .Some(k) {
+            if !k.numbered && !k.edge && k.of(b.verses_in(p.book, p.chapter)) is .Some(v) {
+                return .Some(Hit { book: p.book, chapter: p.chapter, first: v.0, last: v.1, end: k.end, form: .AsSaid, doubt: k.doubt })
+            }
+        }
+    }
+    let next = if i + 1 < words.len() { words[i + 1].text.clone() } else { "" }
+    // "Luke 5, from the beginning".
+    if i > 0 && i >= chapter_end && i <= chapter_end + 2 && edge(words, i) is .Some(false) && !(next == "of" || next == "in") {
+        if words[i - 1].text == "from" || (i > 1 && words[i - 2].text == "from") {
+            return .Some(Hit { book: p.book, chapter: p.chapter, first: 1, last: 1, end: i + 1, form: .AsSaid, turn: true })
+        }
+    }
+    // "In the sixth verse we read", but not of a hymn.
+    if i > 0 && (words[i - 1].text == "in" || (i > 1 && words[i - 1].text == "the" && words[i - 2].text == "in")) && pick(words, i) is .Some(k) {
+        if !k.numbered && !k.edge && !k.from_end && k.first == k.last && k.doubt is .None && !elsewhere(words, k.end) && k.of(b.verses_in(p.book, p.chapter)) is .Some(v) {
+            return .Some(Hit { book: p.book, chapter: p.chapter, first: v.0, last: v.1, end: k.end, form: .AsSaid })
+        }
+    }
+    if is_verse_word(words[i].text) {
+        // "Ecclesiasticus 8, verse 28": a chapter of something unknown, not a verse of this one.
+        if i > since && words[i - 1].mark != 46 && words[i - 1].mark != 63 && words[i - 1].mark != 33 && captions.words.is_digit(words[i - 1].text.byte(0)) { return .None }
+        let .Some(v) = verses(words, i + 1, true) else { return .None }
+        let count = b.verses_in(p.book, p.chapter)
+        if v.0 > count { return .None }
+        return .Some(Hit { book: p.book, chapter: p.chapter, first: v.0, last: std.num.min(v.1, count), end: v.2 })
+    }
+    .None
+}
+
+/// Whether what follows a verse at word `i` puts it in a hymn or anywhere else but the open chapter.
+priv fn elsewhere(words: [Word], i: u64) -> bool {
+    for k in i..std.num.min(i + 3, words.len()) {
+        match words[k].text { "sing" | "sang" | "sings" | "sung" | "hymn" | "song" => return true, "of" | "in" | "from" => if k == i { return true }, _ => {} }
+    }
+    false
+}
+
+priv fn book_named(w: str) -> Option<u64> {
+    for n in NAMES { if n.0 == w { return .Some(n.1) } }
+    .None
+}
+
+/// It is said book first, so it can be written as book, chapter and verse.
+pub fn Found.plain(f: Found) -> bool { f.form is .Printed && f.name_to > 0 && (f.first > 0 || f.chapter_said) }
+
+/// "1 Corinthians 13:4-7", or "John 3" for a whole chapter.
+pub fn Found.label(f: Found, lang: captions.language.Language = .English) -> str {
+    let s = "${captions.bible.book_name(f.book, lang)} ${f.chapter}"
+    if f.first > 0 { s.push("${captions.bible.colon(lang)}${f.first}") }
+    if f.last > f.first { s.push("-${f.last}") }
+    s
+}
+
+/// The reference as it should be written: "John one verse sixteen" becomes "John 1:16". `text` is
+/// what it was found in. The book keeps the name it was given.
+pub fn Found.written(f: Found, b: captions.bible.Bible, text: str) -> str {
+    let said = text[f.from..f.to].clone()
+    if f.form is .AsSaid { return said }
+    let no = b.lang is .Norwegian
+    let range = if f.last > f.first { "${f.first}-${f.last}" } else { "${f.first}" }
+    if f.name_to == 0 {
+        // "Verse nine" on its own stays a phrase, with figures.
+        let verse = if no { "vers $range" } else if f.last > f.first { "verses $range" } else { "verse $range" }
+        let chapter = if no { "kapittel ${f.chapter}" } else { "chapter ${f.chapter}" }
+        let s = if !f.chapter_said { move verse } else if f.first > 0 { "$chapter, $verse" } else { move chapter }
+        if said.byte(0) >= 65 && said.byte(0) <= 90 { return "${s[0..1].upper()}${s[1..s.len()]}" }
+        return s
+    }
+    let name = text[f.name_from..f.name_to].clone()
+    // "Johannes første brev" is printed "1. Johannes".
+    if no && (f.ordinal > 0 || name.contains(" ")) { name = captions.bible.book_name(f.book, b.lang) }
+    else if f.ordinal > 0 { name = "${f.ordinal} $name" }
+    if f.form is .Phrase { return "${text[f.from..f.lead]}$name ${f.chapter}" }
+    if f.first == 0 {
+        // "Mark one of these" is not a chapter; "Romans eight." and "Romans chapter eight" are.
+        let ends = f.to < text.len() && text.byte(f.to) != 32
+        return if f.chapter_said || ends { "$name ${f.chapter}" } else { said }
+    }
+    if b.verses_in(f.book, 2) == 0 { return if said.contains(":") { said } else { "$name $range" } }
+    "$name ${f.chapter}${captions.bible.colon(b.lang)}$range"
+}

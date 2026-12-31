@@ -1,0 +1,39 @@
+namespace captions.correct
+
+fn load() -> captions.bible.Bible needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let b = captions.bible.Bible {}
+    for n in ["KJV", "BSB", "WEB"] { assert b.add(n, std.sys.Fs.read_text("assets/bibles/$n.txt")?) }
+    b.finish()
+    b
+}
+
+fn repaired(b: captions.bible.Bible, speech: str) -> str {
+    let words = speech.split(" ")
+    let .Some(m) = b.find(b.encode(captions.words.tokens(speech)), .None) else { return "no verse" }
+    let _ = fix_quote(b, mut words, m)
+    std.text.join(words, " ")
+}
+
+test "a misheard word is repaired from the verse, and another translation's wording is not touched" {
+    provide { std.sys.Host } {
+        let b = load()?
+        assert repaired(b, "But those who weight on the Lord shall renew their strength, they shall mount up")
+            == "But those who wait on the Lord shall renew their strength, they shall mount up"
+        let nkjv_like = "For God so loved the world that He gave His only begotten Son, that whoever believes in Him"
+        assert repaired(b, nkjv_like) == nkjv_like
+    }
+}
+
+test "misspelt Bible names are repaired and other names are left alone" {
+    provide { std.sys.Host } {
+        let b = load()?
+        let names = b.names()
+        assert names.len() > 1500
+        assert fix_name(b, names, [], "Nebuchadnezer,") == .Some("Nebuchadnezzar,")
+        assert fix_name(b, names, [], "Habakuk's") == .Some("Habakkuk's")
+        for w in ["Johnson", "Norway", "Microsoft", "Abraham", "Tuesday", "Wednesday", "London", "Christmas", "nebuchadnezer", "Hillsong", "Spurgeon", "Everyone", "Welcome", "Computer"] {
+            assert fix_name(b, names, [], w) is .None
+        }
+        assert fix_name(b, names, ["Habakuk Olsen"], "Habakuk") is .None
+    }
+}

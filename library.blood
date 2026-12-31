@@ -1,0 +1,15 @@
+/// Reads the Bibles on a thread of its own, at the start and each time a language is chosen.
+namespace captions.library
+
+@derive(Copy)
+pub struct Wish { pub spoken: captions.language.Language, pub shown: captions.language.Language }
+
+/// Runs until `wishes` is closed.
+pub fn run(bibles: Vec<str>, wishes: std.sync.Channel<Wish>, ready: std.sync.Channel<captions.session.Session>) needs { std.sys.Fs } {
+    loop {
+        let w = try { wishes.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        // Only the latest wish counts.
+        loop { match wishes.try_recv() { .Ok(next) => w = next, .Err(_) => break } }
+        let _ = ready.try_send(captions.session.load(bibles, w.spoken, w.shown))
+    }
+}

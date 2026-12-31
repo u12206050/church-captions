@@ -1,0 +1,65 @@
+/// Runs the whole pipeline on a sound file without a window and prints what the app would show,
+/// with each verse as it is highlighted:
+/// `blood run captions.probe.main -- talk.wav [--from no] [--to en] [--interpreter] [--cpu] [--quiet]`.
+/// Text is not translated here: Apple's translation needs the app around it.
+namespace captions.probe
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, captions.engine.Native } {
+        let args = std.os.args()
+        if args.is_empty() { std.sys.Stdio.write_out("usage: probe FILE.wav [--from no] [--to en] [--interpreter] [--cpu] [--quiet]\n")?; return 2 }
+        let spoken = captions.language.from_code(captions.main.after(args, "--from")) ?? .English
+        let to = captions.language.from_code(captions.main.after(args, "--to")) ?? spoken
+        let data = captions.engine.data_dir()
+        let setup = captions.listener.Setup {
+            engine_dirs: ["${captions.engine.exe_dir()}/engine", "$data/engine"]
+            models: ["$data/models"]
+            force_cpu: args.contains("--cpu")
+            spoken
+        }
+        let quiet = args.contains("--quiet")
+        let commands: std.sync.Channel<captions.listener.Command> = std.sync.Channel.new(16)
+        let events: std.sync.Channel<captions.listener.Event> = std.sync.Channel.new(0)
+        let s = captions.session.load(["assets/bibles", "$data/bibles"], spoken, to)
+        s.set_english_only(args.contains("--interpreter"))
+        let shown = ""
+        let code: u8 = 0
+        scope {
+            let worker = fork { captions.listener.run(setup, commands, events) }
+            let began: u64 = 0
+            loop {
+                let e = match events.recv_timeout(20000000000) { .Ok(e) => e, .Err(_) => break }
+                let at = captions.engine.Native.now_ms() - began
+                match move e {
+                    .Ready { backend } => {
+                        std.sys.Stdio.write_out("ready on $backend\n") ?? ()
+                        began = captions.engine.Native.now_ms()
+                        let _ = commands.try_send(.Interpreted { on: s.english_only })
+                        let _ = commands.try_send(.Start { source: captions.engine.FILE, device: -1, path: args[0].clone() })
+                    }
+                    .Failed { message } => { std.sys.Stdio.write_out("failed: $message\n") ?? (); code = 1; break }
+                    .Heard { from, words, keep_open, done } => {
+                        let line = std.text.join(words.map({ w => w.text.clone() }), " ")
+                        if !quiet || done { std.sys.Stdio.write_out("${at} ms ${if done { "FINAL" } else { "live " }} from $from: $line\n") ?? () }
+                        let _ = s.hear(from, move words, keep_open)
+                        if s.current() is .Some(x) {
+                            let c = x.0
+                            let now = "${s.on_show().ref_at(s.spot(c.now)).label(to)} in ${s.label(c)}"
+                            if now != shown { std.sys.Stdio.write_out("${at} ms VERSE $now\n") ?? (); shown = move now }
+                        }
+                    }
+                    .Turns { from, turns } => s.set_turns(from, turns)
+                    .Stopped { message } => { if !message.is_empty() { std.sys.Stdio.write_out("stopped: $message\n") ?? () }; break }
+                    _ => {}
+                }
+            }
+            let _ = commands.try_send(.Quit)
+            worker.join_ok()
+        }
+        std.sync.Channel.release(move commands)
+        std.sync.Channel.release(move events)
+        s.transcript.show(spoken, false)
+        std.sys.Stdio.write_out("\n${s.transcript.to_text()}")?
+        code
+    }
+}

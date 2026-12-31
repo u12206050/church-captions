@@ -1,0 +1,519 @@
+/// The running transcript: timed words, who said them, and the paragraphs they form.
+///
+/// Speech arrives as revisions. Each one replaces everything from a moment onwards, so a sentence
+/// can be corrected once more of it has been heard, and speaker turns can arrive a second late.
+namespace captions.transcript
+
+/// One word with the time it was spoken, in milliseconds since listening began.
+pub struct Word {
+    pub text: str
+    pub t0: i64
+    pub t1: i64
+    /// 0 until the speaker is known; then the number the speaker model gave the voice.
+    pub speaker: u64 = 0
+    /// How this word and the hidden ones after it are written together, such as "John 1:16" for
+    /// "John one verse sixteen". "" when it is written as heard.
+    pub written: str = ""
+    /// The same in the other language, for the translator: "Johannes 1,16".
+    pub abroad: str = ""
+    pub hidden: bool = false
+    /// Words in another language were left out before this one.
+    pub skipped: bool = false
+}
+
+/// Words `from..=to` written as `text`.
+pub struct Written {
+    pub from: u64
+    pub to: u64
+    pub text: str
+    pub abroad: str = ""
+}
+
+/// The translation of one sentence, found again by when it began.
+pub struct Piece {
+    pub t0: i64
+    pub source: str
+    pub text: str
+}
+
+/// A sentence to be translated.
+pub struct Job {
+    pub t0: i64
+    pub source: str
+    pub from: captions.language.Language
+    pub to: captions.language.Language
+}
+
+/// A stretch of one voice. Voices may overlap.
+@derive(Copy, Eq, Show)
+pub struct Turn {
+    pub speaker: u64
+    pub t0: i64
+    pub t1: i64
+}
+
+pub struct Paragraph {
+    pub speaker: u64
+    pub from: u64
+    pub to: u64
+    /// As it is shown: what was said, or its translation.
+    pub text: str
+    /// Goes up each time the text or speaker changes, so a screen can skip unchanged ones.
+    pub rev: u64
+}
+
+pub struct Transcript {
+    pub words: Vec<Word> = []
+    pub paragraphs: Vec<Paragraph> = []
+    pub turns: Vec<Turn> = []
+    /// Paragraphs the user gave to someone else, which win over the speaker model.
+    fixed: Vec<Turn> = []
+    /// Names by speaker number; "" shows as "Speaker N".
+    names: Vec<str> = []
+    /// Words before this index will not be revised by more speech.
+    pub settled: u64 = 0
+    revs: u64 = 0
+    /// The language on screen.
+    pub shown: captions.language.Language = captions.language.Language.English
+    /// Which language was spoken, from when on.
+    spoken: Vec<(i64, captions.language.Language)> = []
+    /// Translated sentences in the order they were spoken.
+    pieces: Vec<Piece> = []
+    /// Nothing before this paragraph is waiting to be translated.
+    translated: u64 = 0
+    /// There is nothing here that can translate: show what was said.
+    pub untranslated: bool = false
+}
+
+/// A silence this long starts a new paragraph even if the same person goes on.
+const PAUSE_MS: i64 = 2500
+/// Past this many words a paragraph ends at the next full stop, to stay readable.
+const LONG: u64 = 55
+
+pub fn Transcript.clear(mut t: Transcript) {
+    t.words = []
+    t.paragraphs = []
+    t.turns = []
+    t.fixed = []
+    t.names = []
+    t.settled = 0
+    t.revs += 1
+    t.pieces = []
+    t.translated = 0
+    let now = t.language_at(std.i64.MAX)
+    t.spoken = [(std.i64.MIN, now)]
+}
+
+pub fn Transcript.is_empty(t: Transcript) -> bool { t.words.is_empty() }
+
+/// Replaces every word from `from` onwards. With `settled`, more speech will not revise `words`
+/// that start before `keep_open`.
+pub fn Transcript.hear(mut t: Transcript, from: i64, move words: Vec<Word>, keep_open: i64) -> u64 {
+    let at = t.words.len()
+    while at > 0 && t.words[at - 1].t0 >= from { at -= 1 }
+    t.words.truncate(at)
+    for w in move words { t.words.push(move w) }
+    t.settled = at
+    while t.settled < t.words.len() && t.words[t.settled].t0 < keep_open { t.settled += 1 }
+    let first = t.assign(at)
+    t.reflow(std.num.min(at, first))
+    at
+}
+
+/// Puts right one word that was misheard.
+pub fn Transcript.replace_word(mut t: Transcript, i: u64, text: str) {
+    if t.words[i].text == text { return }
+    t.words[i].text = text.clone()
+    t.reflow(i)
+}
+
+/// Word `i`, or the start of the words written together with it.
+pub fn Transcript.whole(t: Transcript, i: u64) -> u64 {
+    let at = i
+    while at > 0 && at < t.words.len() && t.words[at].hidden { at -= 1 }
+    at
+}
+
+/// Sets which words from `from` on are written together. What was heard stays underneath, so a
+/// correction still replaces the right words.
+pub fn Transcript.write(mut t: Transcript, from: u64, groups: Vec<Written>) {
+    let first = t.words.len()
+    let g: u64 = 0
+    for i in from..t.words.len() {
+        while g < groups.len() && groups[g].to < i { g += 1 }
+        let within = g < groups.len() && i >= groups[g].from
+        let hidden = within && i > groups[g].from
+        let text = if within && !hidden { groups[g].text.clone() } else { "" }
+        t.words[i].abroad = if within && !hidden { groups[g].abroad.clone() } else { "" }
+        if t.words[i].hidden != hidden || t.words[i].written != text {
+            t.words[i].hidden = hidden
+            t.words[i].written = move text
+            first = std.num.min(first, i)
+        }
+    }
+    if first < t.words.len() { t.reflow(first) }
+}
+
+/// Replaces the speaker turns that end after `from`.
+pub fn Transcript.set_turns(mut t: Transcript, from: i64, turns: Vec<Turn>) {
+    t.turns.retain({ x => x.t1 <= from })
+    for x in turns { if x.t1 > from { t.turns.push(x) } }
+    let at = t.words.len()
+    while at > 0 && t.words[at - 1].t1 > from { at -= 1 }
+    let first = t.assign(at)
+    if first < t.words.len() { t.reflow(first) }
+}
+
+/// Whose voice covers a word best: the largest overlap, else the nearest turn within a second.
+priv fn voice_at(turns: Vec<Turn>, t0: i64, t1: i64) -> u64 {
+    let best: u64 = 0
+    let most: i64 = 0
+    let near: u64 = 0
+    let gap: i64 = 1000
+    // Turns are in time order, so only the recent ones can matter.
+    let i = turns.len()
+    while i > 0 {
+        i -= 1
+        let x = turns[i]
+        if x.t1 < t0 - 60000 { break }
+        let over = std.num.min(x.t1, t1) - std.num.max(x.t0, t0)
+        if over > most { most = over; best = x.speaker }
+        let away = std.num.max(x.t0 - t1, t0 - x.t1)
+        if away >= 0 && away < gap { gap = away; near = x.speaker }
+    }
+    if best > 0 { best } else { near }
+}
+
+pub fn ends_sentence(w: str) -> bool {
+    let n = w.len()
+    // Step back over closing quotes: ", ', and the last byte pattern of ” and ’.
+    while n > 0 {
+        if w.byte(n - 1) == 34 || w.byte(n - 1) == 39 { n -= 1 }
+        else if n >= 3 && w.byte(n - 3) == 226 && w.byte(n - 2) == 128 { n -= 3 }
+        else { break }
+    }
+    n > 0 && (w.byte(n - 1) == 46 || w.byte(n - 1) == 63 || w.byte(n - 1) == 33)
+}
+
+/// Works out who said each word from `at` on. Returns the first word whose speaker changed.
+priv fn Transcript.assign(mut t: Transcript, at: u64) -> u64 {
+    let n = t.words.len()
+    // Start a little earlier: a late turn can move a boundary back to the sentence's start.
+    let from = at.saturating_sub(12)
+    let who: Vec<u64> = Vec.with_capacity(n - from)
+    for i in from..n {
+        let last = if who.is_empty() { if from > 0 { t.words[from - 1].speaker } else { 0 } } else { who[who.len() - 1] }
+        let v = voice_at(t.turns, t.words[i].t0, t.words[i].t1)
+        who.push(if v == 0 { last } else { v })
+    }
+    let m = who.len()
+    // The voice model is about a word out at a change: move changes to a sentence end close by.
+    let i: u64 = 1
+    while i < m {
+        if who[i] == who[i - 1] || who[i - 1] == 0 { i += 1; continue }
+        let cut = i
+        for d in 0..=3u64 {
+            if i >= d + 1 && ends_sentence(t.words[from + i - d - 1].text) { cut = i - d; break }
+            if i + d < m && ends_sentence(t.words[from + i + d - 1].text) { cut = i + d; break }
+        }
+        let (old, new) = (who[i - 1], who[i])
+        for k in cut..i { who[k] = new }
+        for k in i..std.num.min(cut, m) { who[k] = old }
+        i = std.num.max(i, cut) + 1
+    }
+    // A single word given to somebody else in the middle of a sentence is a slip, not a turn.
+    for k in 1..m {
+        if k + 1 < m && who[k] != who[k - 1] && who[k + 1] == who[k - 1] && !ends_sentence(t.words[from + k - 1].text) { who[k] = who[k - 1] }
+    }
+    let first = n
+    for k in 0..m {
+        let w = t.words[from + k].t0
+        for f in t.fixed { if w >= f.t0 && w <= f.t1 { who[k] = f.speaker } }
+        if t.words[from + k].speaker != who[k] {
+            t.words[from + k].speaker = who[k]
+            first = std.num.min(first, from + k)
+        }
+    }
+    first
+}
+
+/// Rebuilds the paragraphs from the one that holds word `from`.
+priv fn Transcript.reflow(mut t: Transcript, from: u64) {
+    let keep = t.paragraphs.len()
+    while keep > 0 && t.paragraphs[keep - 1].to >= from { keep -= 1 }
+    // The paragraph before may now run on into this text.
+    keep = keep.saturating_sub(1)
+    t.paragraphs.truncate(keep)
+    t.translated = std.num.min(t.translated, keep)
+    t.revs += 1
+    let i = if keep > 0 { t.paragraphs[keep - 1].to } else { 0 }
+    let start = i
+    let n = t.words.len()
+    while i < n {
+        let brk = i + 1 == n
+        if !brk {
+            let a = t.words[i].t1
+            // Waiting for the interpreter is no pause.
+            let b = if t.words[i + 1].skipped { a } else { t.words[i + 1].t0 }
+            let ended = ends_sentence(t.words[i].text)
+            brk = !t.same_person(t.words[i].speaker, t.words[i + 1].speaker)
+                || t.language_at(t.words[i].t0) != t.language_at(t.words[i + 1].t0)
+                || (b - a >= PAUSE_MS && (ended || b - a >= PAUSE_MS * 2))
+                || (ended && i + 1 - start >= LONG)
+        }
+        i += 1
+        // Words written together stay together.
+        if !brk || (i < n && t.words[i].hidden) { continue }
+        let text = t.shown_from(start, i)
+        t.paragraphs.push(Paragraph { speaker: t.words[start].speaker, from: start, to: i, text: move text, rev: t.revs })
+        start = i
+    }
+}
+
+/// Whether two speaker numbers are one person: the user may give two voices the same name.
+pub fn Transcript.same_person(t: Transcript, a: u64, b: u64) -> bool {
+    if a == b || a == 0 || b == 0 { return true }
+    let name = t.given_name(a)
+    !name.is_empty() && name == t.given_name(b)
+}
+
+/// The name the user gave a speaker, or "".
+pub fn Transcript.given_name(t: Transcript, speaker: u64) -> str {
+    if speaker < t.names.len() { t.names[speaker].clone() } else { "" }
+}
+
+/// What to call a speaker on screen.
+pub fn Transcript.name(t: Transcript, speaker: u64) -> str {
+    let n = t.given_name(speaker)
+    if !n.is_empty() { return n }
+    let word = t.shown.say("Speaker", "Taler")
+    if speaker == 0 { word } else { "$word $speaker" }
+}
+
+/// Names a speaker everywhere, past and to come.
+pub fn Transcript.rename(mut t: Transcript, speaker: u64, name: str) {
+    while t.names.len() <= speaker { t.names.push("") }
+    t.names[speaker] = name.trim().clone()
+    t.reflow(0)
+}
+
+/// Gives one paragraph to a person by name: an existing one, or somebody new.
+pub fn Transcript.reassign(mut t: Transcript, paragraph: u64, name: str) {
+    if paragraph >= t.paragraphs.len() || name.trim().is_empty() { return }
+    let who: u64 = 0
+    for i in 1..std.num.max(t.names.len(), 1) { if who == 0 && t.name(i) == name.trim() { who = i } }
+    for i in 1..9u64 { if who == 0 && t.name(i) == name.trim() { who = i } }
+    if who == 0 {
+        // Numbers from 100 up are people the user added, clear of the model's own.
+        who = std.num.max(t.names.len(), 100)
+        while t.names.len() <= who { t.names.push("") }
+        t.names[who] = name.trim().clone()
+    }
+    let p = t.paragraphs[paragraph]
+    let span = Turn { speaker: who, t0: t.words[p.from].t0, t1: t.words[p.to - 1].t0 }
+    t.fixed.push(span)
+    for i in p.from..p.to { t.words[i].speaker = who }
+    t.reflow(0)
+}
+
+/// Words `from..to` as text.
+pub fn Transcript.text_from(t: Transcript, from: u64, to: u64) -> str {
+    let out = ""
+    for k in from..to {
+        let w = t.words[k]
+        if w.hidden { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(if w.written.is_empty() { w.text } else { w.written })
+    }
+    out
+}
+
+/// The language spoken at a moment.
+pub fn Transcript.language_at(t: Transcript, at: i64) -> captions.language.Language {
+    let i = t.spoken.len()
+    while i > 0 { i -= 1; if t.spoken[i].0 <= at { return t.spoken[i].1 } }
+    if t.spoken.is_empty() { .English } else { t.spoken[0].1 }
+}
+
+/// From `at` on, `l` is spoken.
+pub fn Transcript.speak(mut t: Transcript, l: captions.language.Language, at: i64) {
+    t.spoken.retain({ x => x.0 < at && !t.words.is_empty() })
+    t.spoken.push((if t.words.is_empty() { std.i64.MIN } else { at }, l))
+}
+
+/// The first word in the language spoken now.
+pub fn Transcript.since(t: Transcript) -> u64 {
+    let at = t.language_since()
+    t.words.find_index({ w => w.t0 >= at }) ?? t.words.len()
+}
+
+/// The moment from which the language now spoken was chosen.
+pub fn Transcript.language_since(t: Transcript) -> i64 { if t.spoken.len() < 2 { std.i64.MIN } else { t.spoken[t.spoken.len() - 1].0 } }
+
+/// Shows everything in `l`, translated where something else was spoken.
+pub fn Transcript.show(mut t: Transcript, l: captions.language.Language, can_translate: bool) {
+    if t.shown == l && t.untranslated != can_translate { return }
+    t.shown = l
+    t.untranslated = !can_translate
+    t.redo()
+}
+
+priv fn Transcript.redo(mut t: Transcript) {
+    t.paragraphs = []
+    t.translated = 0
+    t.reflow(0)
+}
+
+priv fn Transcript.foreign(t: Transcript, word: u64) -> bool {
+    !t.untranslated && t.language_at(t.words[word].t0) != t.shown
+}
+
+/// Longest run of words translated at once, where nobody ends a sentence.
+const SENTENCE: u64 = 45
+
+/// Where the sentence that begins at word `i` ends.
+priv fn Transcript.sentence_end(t: Transcript, i: u64, limit: u64) -> u64 {
+    let k = i
+    while k < limit {
+        k += 1
+        if k < limit && t.words[k].hidden { continue }
+        if ends_sentence(t.words[k - 1].text) || k - i >= SENTENCE { return k }
+    }
+    limit
+}
+
+/// Words `from..to` as they go to the translator.
+fn Transcript.source(t: Transcript, from: u64, to: u64) -> str {
+    let out = ""
+    for k in from..to {
+        let w = t.words[k]
+        if w.hidden { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(if !w.abroad.is_empty() { w.abroad } else if !w.written.is_empty() { w.written } else { w.text })
+    }
+    out
+}
+
+/// The translation that belongs to a sentence, and whether it is of these very words. A sentence
+/// that was only revised keeps its old translation until the new one is there.
+priv fn Transcript.piece(t: Transcript, t0: i64, source: str) -> Option<(u64, bool)> {
+    let old: Option<u64> = .None
+    let near: i64 = 700
+    let i = t.pieces.len()
+    while i > 0 {
+        i -= 1
+        let x = t.pieces[i]
+        if x.t0 > t0 + 3000 { continue }
+        if x.t0 < t0 - 3000 { break }
+        if x.source == source { return .Some((i, true)) }
+        let away = if x.t0 > t0 { x.t0 - t0 } else { t0 - x.t0 }
+        if away < near { near = away; old = .Some(i) }
+    }
+    if old is .Some(k) { .Some((k, false)) } else { .None }
+}
+
+/// Words `from..to`, which begin a sentence, as they are shown.
+pub fn Transcript.shown_from(t: Transcript, from: u64, to: u64) -> str {
+    if from >= to || !t.foreign(from) { return t.text_from(from, to) }
+    let out = ""
+    let i = from
+    while i < to {
+        let end = t.sentence_end(i, to)
+        if t.piece(t.words[i].t0, t.source(i, end)) is .Some(p) {
+            if !out.is_empty() { out.push(" ") }
+            out.push(t.pieces[p.0].text)
+        }
+        i = end
+    }
+    if out.is_empty() { "…" } else { out }
+}
+
+/// The next sentence to translate: the one being spoken if `live`, else the newest that has ended
+/// and is not translated yet.
+pub fn Transcript.to_translate(mut t: Transcript, live: bool) -> Option<Job> {
+    let k = t.paragraphs.len()
+    let behind = false
+    while k > t.translated {
+        k -= 1
+        let (from, to) = (t.paragraphs[k].from, t.paragraphs[k].to)
+        if !t.foreign(from) { continue }
+        let best: Option<Job> = .None
+        let i = from
+        while i < to {
+            let end = t.sentence_end(i, to)
+            let source = t.source(i, end)
+            let t0 = t.words[i].t0
+            if !(t.piece(t0, source) is .Some((_, true))) {
+                // Still growing: the last words so far, and more speech can change them.
+                let open = end == t.words.len() && end > t.settled
+                if open && !live { behind = true }
+                else { best = .Some(Job { t0, source: move source, from: t.language_at(t0), to: t.shown }) }
+            }
+            i = end
+        }
+        if best is .Some(_) { return best }
+    }
+    if !behind { t.translated = t.paragraphs.len() }
+    .None
+}
+
+/// Takes in a translation.
+pub fn Transcript.translated_to(mut t: Transcript, j: Job, text: str) {
+    t.pieces.retain({ x => x.t0 < j.t0 - 700 || x.t0 > j.t0 + 700 || x.source == j.source })
+    let at = t.pieces.len()
+    while at > 0 && t.pieces[at - 1].t0 > j.t0 { at -= 1 }
+    t.pieces.insert(at, Piece { t0: j.t0, source: j.source.clone(), text: text.clone() }) ?? ()
+    for i in 0..t.paragraphs.len() {
+        let k = t.paragraphs.len() - 1 - i
+        let (from, to) = (t.paragraphs[k].from, t.paragraphs[k].to)
+        if t.words[to - 1].t1 < j.t0 - 3000 { break }
+        if t.words[from].t0 > j.t0 + 3000 { continue }
+        let now = t.shown_from(from, to)
+        if now != t.paragraphs[k].text { t.revs += 1; t.paragraphs[k].rev = t.revs; t.paragraphs[k].text = move now }
+    }
+}
+
+/// Everybody heard or named so far.
+pub fn Transcript.people(t: Transcript) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in t.paragraphs {
+        if p.speaker == 0 { continue }
+        let n = t.name(p.speaker)
+        if !out.contains(n) { out.push(move n) }
+    }
+    out
+}
+
+/// How many people have been heard.
+pub fn Transcript.voices(t: Transcript) -> u64 { t.people().len() }
+
+/// The start of the sentence that is `count` sentences from the end, as a word index.
+pub fn Transcript.last_sentences(t: Transcript, count: u64) -> u64 {
+    let i = t.words.len()
+    let left = count
+    while i > 0 {
+        if i < t.words.len() && !t.words[i].hidden && ends_sentence(t.words[i - 1].text) {
+            left -= 1
+            if left == 0 { return i }
+        }
+        i -= 1
+    }
+    0
+}
+
+/// The whole transcript as plain text, one paragraph per block, with names. Under a translation
+/// stands what was said.
+pub fn Transcript.to_text(t: Transcript) -> str {
+    let out = ""
+    let last = ""
+    let many = t.voices() > 1 || t.names.any({ n => !n.is_empty() })
+    for p in t.paragraphs {
+        let name = t.name(p.speaker)
+        if many && name != last { out.push("$name:\n") }
+        last = move name
+        out.push(p.text)
+        if t.foreign(p.from) { out.push("\n[${t.text_from(p.from, p.to)}]") }
+        out.push("\n\n")
+    }
+    out
+}

@@ -1,0 +1,279 @@
+/// Church Captions: live captions with speaker names and the Bible verses being read.
+///
+/// The window runs here. Listening and the speech engine run on a thread of their own
+/// (`listener.blood`), as does loading the Bibles, so the window never waits for either.
+namespace captions.main
+
+const TITLE: str = "Church Captions"
+
+struct Places {
+    engine: Vec<str>
+    models: Vec<str>
+    bibles: Vec<str>
+    settings: str
+    /// The page for phones, and the set-up code of the online relay.
+    page: Vec<str>
+    relay: str
+    tunnel: str = ""
+}
+
+fn places() -> Places needs { captions.engine.Native } {
+    let exe = captions.engine.exe_dir()
+    let data = captions.engine.data_dir()
+    Places {
+        // Beside the program on Windows, in the app bundle on a Mac, then the shared data folder.
+        engine: ["$exe/engine", "$exe/../Frameworks/engine", "$data/engine"]
+        models: ["$exe/models", "$exe/../Resources/models", "$data/models"]
+        bibles: ["$exe/bibles", "$exe/../Resources/bibles", "assets/bibles", "$data/bibles"]
+        settings: "$data/settings.txt"
+        page: ["$exe/viewer.html", "$exe/../Resources/viewer.html", "assets/viewer.html"]
+        relay: "$data/relay.txt"
+    }
+}
+
+/// Carries out what the app asked of the outside world.
+fn obey(mut a: captions.app.App, mut link: captions.link.Link, sh: ui.Window, commands: std.sync.Channel<captions.listener.Command>, wishes: std.sync.Channel<captions.library.Wish>, places: Places) needs { ui.WindowHost, std.sys.Fs, std.sys.Random, captions.engine.Native, captions.link.Net } {
+    let orders = std.mem.take(mut a.orders)
+    for o in move orders {
+        match move o {
+            .Listen { source, device } => { let _ = commands.try_send(.Start { source, device, path: "" }) }
+            .StopListening => { let _ = commands.try_send(.Stop) }
+            .Forget => { let _ = commands.try_send(.Reset) }
+            .RefreshDevices => { let _ = commands.try_send(.Devices) }
+            .SaveSettings => std.sys.Fs.write_atomic(places.settings, a.settings.to_text()) ?? ()
+            .Interpreted { on } => { let _ = commands.try_send(.Interpreted { on }) }
+            .Share { on } => { if on { share(mut a, mut link, places) } else { link.stop(mut a) } }
+            .NewLink => {
+                let on = a.share.on
+                link.stop(mut a)
+                a.settings.room = ""
+                if on { share(mut a, mut link, places) }
+            }
+            .SaveRelay => std.sys.Fs.write_atomic(places.relay, "${a.share.relay.at}#${a.share.relay.key}\n") ?? ()
+            .CopyLink { church } => {
+                let done = sh.clipboard_write(if church { a.share.church } else { a.share.link() })
+                a.say(if done { a.t("Link copied", "Lenken er kopiert") } else { a.t("Copying did not work", "Kopieringen virket ikke") }, captions.engine.Native.now_ms())
+            }
+            .CopyTranscript => {
+                let done = sh.clipboard_write(a.session.transcript.to_text())
+                a.say(if done { a.t("Copied", "Kopiert") } else { a.t("Copying did not work", "Kopieringen virket ikke") }, captions.engine.Native.now_ms())
+            }
+            .Speak { language } => { let _ = commands.try_send(.Speak { language }) }
+            .LoadBibles => { let _ = wishes.try_send(captions.library.Wish { spoken: a.settings.spoken, shown: a.settings.shown }) }
+            .SaveTranscript => {
+                if a.session.transcript.is_empty() { a.say(a.t("There is nothing to save yet", "Det er ingenting å lagre ennå"), captions.engine.Native.now_ms()); continue }
+                let path = "${captions.engine.documents_dir()}/${captions.engine.stamp()}.txt"
+                let done = try { std.sys.Fs.write_atomic(path, a.session.transcript.to_text())?; true } catch { std.sys.IoError { .. } => false }
+                a.say(if done { a.t("Saved in Documents, Church Captions", "Lagret i Dokumenter, Church Captions") } else { a.t("Saving did not work", "Lagringen virket ikke") }, captions.engine.Native.now_ms())
+            }
+        }
+    }
+}
+
+/// Starts sharing, with the same link as last time.
+fn share(mut a: captions.app.App, mut link: captions.link.Link, places: Places) needs { std.sys.Fs, std.sys.Random, captions.engine.Native, captions.link.Net } {
+    if a.settings.room.is_empty() {
+        a.settings.room = captions.share.new_code() ?? ""
+        std.sys.Fs.write_atomic(places.settings, a.settings.to_text()) ?? ()
+    }
+    if a.settings.room.is_empty() { a.say(a.t("Sharing did not start. Please try again.", "Delingen startet ikke. Prøv igjen."), captions.engine.Native.now_ms()); return }
+    a.share.code = a.settings.room.clone()
+    let page = ""
+    for path in places.page { if page.is_empty() { page = std.sys.Fs.read_text(path) ?? "" } }
+    link.start(mut a, page, captions.engine.Native.now_ms())
+}
+
+/// Makes the picture of the QR code when the link has changed.
+fn picture(mut a: captions.app.App, mut sh: ui.Window) needs { ui.WindowHost } {
+    let link = a.share.best()
+    if link.is_empty() || link == a.code_of { return }
+    let .Some(c) = captions.qr.encode(link) else { return }
+    // Eight dots to a square, and the light border that scanners need.
+    let side = (c.size + 8) * 8
+    let dots: Vec<u8> = Vec.filled(side * side * 4, 255)
+    for y in 0..side {
+        for x in 0..side {
+            let (i, j) = (x / 8, y / 8)
+            if i < 4 || j < 4 || i >= c.size + 4 || j >= c.size + 4 || !c.is_dark(i - 4, j - 4) { continue }
+            for k in 0..3u64 { dots[(y * side + x) * 4 + k] = 0 }
+        }
+    }
+    a.code = sh.replace_image(a.code, dots, side, side)
+    a.code_of = move link
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, captions.engine.Native, captions.link.Net, ui.WindowHost } {
+        let args = std.os.args()
+        let at = places()
+        let a = captions.app.App { settings: captions.settings.parse(std.sys.Fs.read_text(at.settings) ?? "") }
+        // For trying things out: `--settings FILE`, `--play talk.wav` and `--example [sheet]`.
+        let own = after(args, "--settings")
+        if !own.is_empty() { a.settings = captions.settings.parse(std.sys.Fs.read_text(own) ?? ""); at.settings = move own }
+        a.set_languages()
+        if args.contains("--example") { a.example = after(args, "--example"); a.want_example = true }
+        // `--relay FILE` is another set-up code, and `--share` starts sharing at once.
+        let relay = after(args, "--relay")
+        if !relay.is_empty() { at.relay = move relay }
+        a.share.relay = captions.share.relay_from(std.sys.Fs.read_text(at.relay) ?? "") ?? captions.share.Relay {}
+        // `--tunnel FILE` is the cloudflared to use. Without it `--share` stays on the church Wi-Fi and the relay.
+        at.tunnel = after(args, "--tunnel")
+        a.share.tool = at.tunnel.clone()
+        a.share.wide = !at.tunnel.is_empty()
+        if args.contains("--share") { a.orders.push(.Share { on: true }) }
+        a.interpreted()
+        let play = after(args, "--play")
+        let commands: std.sync.Channel<captions.listener.Command> = std.sync.Channel.new(64)
+        let events: std.sync.Channel<captions.listener.Event> = std.sync.Channel.new(0)
+        let library: std.sync.Channel<captions.session.Session> = std.sync.Channel.new(0)
+        let wishes: std.sync.Channel<captions.library.Wish> = std.sync.Channel.new(0)
+        let jobs: std.sync.Channel<captions.transcript.Job> = std.sync.Channel.new(4)
+        let translated: std.sync.Channel<captions.translator.Done> = std.sync.Channel.new(0)
+        let setup = captions.listener.Setup { engine_dirs: at.engine.clone(), models: at.models.clone(), force_cpu: args.contains("--cpu"), spoken: a.settings.spoken }
+        let code: u8 = 0
+        scope {
+            let listener = fork { captions.listener.run(setup, commands, events) }
+            let loader = fork { captions.library.run(at.bibles, wishes, library) }
+            let translator = fork { captions.translator.run(jobs, translated) }
+            let _ = wishes.try_send(captions.library.Wish { spoken: a.settings.spoken, shown: a.settings.shown })
+            code = window(mut a, at, commands, events, wishes, library, jobs, translated, play)
+            let _ = commands.try_send(.Quit)
+            std.sync.Channel.close(wishes)
+            std.sync.Channel.close(jobs)
+            translator.join_ok()
+            loader.join_ok()
+            listener.join_ok()
+        }
+        std.sync.Channel.release(move commands)
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move library)
+        std.sync.Channel.release(move wishes)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move translated)
+        code
+    }
+}
+
+/// The value after a flag, or "".
+pub fn after(args: Vec<str>, flag: str) -> str {
+    let i = args.find_index({ x => x == flag }) ?? args.len()
+    if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+}
+
+/// Scrolls one view as a wheel over it would.
+fn scroll_by(mut w: ui.Scene<captions.app.Msg>, mut a: captions.app.App, id: ui.Id, dy: f32) {
+    if dy < 0.5 && dy > -0.5 { return }
+    if w.rect_of(id) is .Some(r) {
+        w.input_with(mut a, .Wheel { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, dy, precise: true }, captions.view.draw) { mut _a, move _m, move cmds => move cmds }
+    }
+}
+
+fn window(
+    mut a: captions.app.App,
+    at: Places,
+    commands: std.sync.Channel<captions.listener.Command>,
+    events: std.sync.Channel<captions.listener.Event>,
+    wishes: std.sync.Channel<captions.library.Wish>,
+    library: std.sync.Channel<captions.session.Session>,
+    jobs: std.sync.Channel<captions.transcript.Job>,
+    translated: std.sync.Channel<captions.translator.Done>,
+    play: str,
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Random, captions.engine.Native, captions.link.Net } {
+    let theme = if a.settings.colours is .Light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let sh = ui.Window.open(1240.0, 800.0, TITLE, theme, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let _ = sh.set_min_size(640.0, 480.0)
+    let w = ui.Scene.open<captions.app.Msg>(512, 1240.0, 800.0)
+    let blank = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, blank)
+    let text = ui.OutlineText {}
+    if a.want_example {
+        a.session = library.recv() ?? captions.session.Session {}
+        a.interpreted()
+        captions.example.show(mut a)
+    }
+    let playing = play.is_empty()
+    let offset: f32 = 0.0
+    let nowhere: (u64, u64, u64, u64) = (std.u64.MAX, 0, 0, 0)
+    let shown = nowhere
+    let tries: u64 = 0
+    let link = captions.link.Link { tool: at.tunnel.clone() }
+    loop {
+        let changed = false
+        if library.try_recv() is .Ok(s) {
+            let ready = s.clone()
+            ready.take_over(mut a.session)
+            // What was picked by hand is a place in the Bible from before.
+            if ready.bible.lang != a.session.bible.lang { a.picked = .None }
+            a.session = move ready
+            changed = true
+        }
+        loop {
+            let e = match events.try_recv() { .Ok(e) => e, .Err(_) => break }
+            a.heard(move e)
+            changed = true
+        }
+        loop {
+            let d = match translated.try_recv() { .Ok(d) => d, .Err(_) => break }
+            a.translated(d)
+            changed = true
+        }
+        if a.to_translate(captions.engine.Native.now_ms()) is .Some(j) { let _ = jobs.try_send(j.clone()) }
+        if !playing && (a.status is .Ready || a.want_example) && !a.session.bible.is_empty() {
+            playing = true
+            a.status = .Listening
+            let _ = commands.try_send(.Start { source: captions.engine.FILE, device: -1, path: play.clone() })
+        }
+        if changed { w.invalidate() }
+
+        let open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
+            sh.poll_inputs_with(16, mut into, mut w, mut a, text, captions.view.draw) { mut a, move msg, move cmds =>
+                a.on(move msg, mut cmds)
+                move cmds
+            }
+        }
+        if !open { link.stop(mut a); break }
+        if !a.orders.is_empty() { obey(mut a, mut link, sh, commands, wishes, at); w.invalidate() }
+        if link.tick(mut a, captions.engine.Native.now_ms()) { picture(mut a, mut sh); w.invalidate() }
+        if !a.toast.is_empty() && captions.engine.Native.now_ms() > a.toast_until { a.toast = ""; w.invalidate() }
+
+        let kind = w.step_host_with(a, mut sh, captions.view.draw)
+        if !(kind is .Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+
+        // An open sheet lies over the text and would be the one to scroll.
+        let covered = !(a.sheet is .None) || a.naming.open
+        // Keep the newest words in view until the user scrolls back, and again once they return.
+        if w.scroll_range_of(captions.view.transcript_scroll()) is .Some(range) {
+            let now = w.scroll_of(captions.view.transcript_scroll())
+            if a.follow && now < offset - 4.0 { a.follow = false; w.invalidate() }
+            else if !a.follow && now >= range.most - 4.0 { a.follow = true; w.invalidate() }
+            if a.follow && !covered { scroll_by(mut w, mut a, captions.view.transcript_scroll(), range.most - now) }
+            offset = w.scroll_of(captions.view.transcript_scroll())
+        }
+        // Pictures taken off-screen have no display to pace them.
+        if !play.is_empty() { captions.engine.Native.sleep_ms(16) }
+        // Turn the card to the verse being read whenever it moves or the text changes size, and
+        // otherwise leave it where the user put it.
+        let card = captions.view.card_scroll()
+        // The card goes while live words lose their reference for a moment, and comes back at the top.
+        if a.card() is .None || w.rect_of(card) is .None { shown = nowhere; tries = 0 }
+        if a.card() is .Some(c) {
+            let tall = if w.rect_of(card) is .Some(r) { r.h.to_u64() } else { 0 }
+            let view = (c.first, c.now, a.settings.size * 100 + a.translation(), tall)
+            if view != shown && !covered {
+                if w.rect_of(card) is .Some(frame) && w.rect_of(captions.view.card_verse(a.session.spot(c.now))) is .Some(verse) && w.scroll_range_of(card) is .Some(range) {
+                    // A little of what comes before stays in sight above it.
+                    let above = std.num.clamp((frame.h - verse.h) * 0.4, 0.0, frame.h * 0.3)
+                    let at = w.scroll_of(card)
+                    let by = std.num.clamp(at + verse.y - frame.y - above, 0.0, range.most) - at
+                    // On a busy computer the first try can come before the verses are laid out.
+                    if (by < 2.0 && by > -2.0) || tries > 20 { shown = view; tries = 0 }
+                    else { scroll_by(mut w, mut a, card, by); tries += 1; w.invalidate() }
+                }
+            }
+        }
+    }
+    0
+}

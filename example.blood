@@ -1,0 +1,54 @@
+/// Sample text, for choosing a layout before the service and for looking at the app in tests.
+namespace captions.example
+
+const LINES: [(u64, str); 7] = [
+    (1, "Good morning everyone, and welcome. It is good to see you all here today. We have been walking through the Gospel of John together these last few weeks, and this morning we come to a passage that most of you could say in your sleep."),
+    (1, "Please turn with me to John chapter 3, verse 16. For God so loved the world that He gave His only begotten Son, that whoever believes in Him should not perish but have everlasting life. Now, I want you to notice something about that sentence. It does not begin with us, it begins with God."),
+    (2, "Thank you, Pastor. Our second reading is from the prophet Isaiah, chapter 40. But those who wait on the Lord shall renew their strength, they shall mount up with wings like eagles, they shall run and not be weary, they shall walk and not faint. That is the word of the Lord."),
+    (1, "Thank you, Anna. When Nebuchadnezzar threw three men into the furnace, he looked in and saw a fourth. So whatever furnace you are standing in this week, remember what Paul wrote to the Romans."),
+    (1, "Philippians four, verses 6 and 7. Be anxious for nothing, but in everything by prayer and supplication, with thanksgiving, let your requests be made known to God; and the peace of God, which surpasses all understanding, will guard your hearts and minds through Christ Jesus."),
+    (3, "Could I ask you all to pray for the Hansen family this week?"),
+    (1, "Of course. Let us pray together. Father, we thank you for this morning, and for every person in this"),
+]
+
+const NORWEGIAN: [(u64, str); 7] = [
+    (1, "God morgen alle sammen, og velkommen. Så godt å se dere her i dag. Vi har lest oss gjennom Johannesevangeliet de siste ukene, og i dag kommer vi til et vers som de fleste av dere kan utenat."),
+    (1, "Slå opp i Johannes 3 vers 16. For så har Gud elsket verden at han ga sin Sønn, den enbårne, for at hver den som tror på ham, ikke skal fortapes, men ha evig liv. Legg merke til én ting ved den setningen. Den begynner ikke med oss, den begynner med Gud."),
+    (2, "Takk skal du ha. Den andre teksten står hos profeten Jesaja, kapittel 40. Men de som venter på Herren, får ny kraft, de løfter vingene som ørner, de løper og blir ikke trette, de går og blir ikke mødige. Slik lyder Herrens ord."),
+    (1, "Takk, Anna. Da Nebukadnesar kastet tre menn i ildovnen, så han inn og fikk se en fjerde. Så hvilken ovn du enn står i denne uken, husk hva Paulus skrev til romerne."),
+    (1, "Filipperne 4 vers 6 og 7. Vær ikke bekymret for noe, men la i alle ting deres bønneemner komme fram for Gud i påkallelse og bønn med takk, og Guds fred, som overgår all forstand, skal bevare deres hjerter og deres tanker i Kristus Jesus."),
+    (3, "Kan jeg be alle om å huske på familien Hansen i bønn denne uken?"),
+    (1, "Selvsagt. La oss be sammen. Far, vi takker deg for denne morgenen, og for hver eneste en i dette"),
+]
+
+pub fn show(mut a: captions.app.App) {
+    // Before the listener's clock starts, so real speech follows on instead of replacing it.
+    let at: i64 = -20000000
+    let turns: Vec<captions.transcript.Turn> = []
+    let lines = if a.settings.spoken is .Norwegian { NORWEGIAN } else { LINES }
+    // "long" stands for a three-hour service.
+    for n in 0..if a.example == "long" { lines.len() * 80 } else { lines.len() } {
+        let (who, text) = lines[n % lines.len()]
+        let words: Vec<captions.transcript.Word> = []
+        let from = at
+        for w in text.split(" ") { words.push(captions.transcript.Word { text: w.clone(), t0: at, t1: at + 280 }); at += 320 }
+        turns.push(captions.transcript.Turn { speaker: who, t0: from, t1: at })
+        let _ = a.session.hear(from, move words, from)
+        at += 3000
+    }
+    a.session.transcript.set_turns(-20000000, turns)
+    a.session.transcript.rename(1, if a.settings.spoken is .Norwegian { "Pastor Johannes" } else { "Pastor John" })
+    a.session.transcript.rename(2, "Anna")
+    a.status = .Listening
+    a.level = 0.2
+    match a.example {
+        "sound" => { a.sheet = .Sound; a.devices = ["MacBook Pro Microphone", "Scarlett 2i2 USB"] }
+        "languages" => a.sheet = .Languages
+        "display" => a.sheet = .Display
+        "save" => a.sheet = .Transcript
+        "share" => a.sheet = .Share
+        "code" => { a.sheet = .Share; a.coding = true }
+        "name" => a.naming = captions.app.Naming { open: true, speaker: 3, paragraph: a.session.transcript.paragraphs.len() - 2 }
+        _ => {}
+    }
+}

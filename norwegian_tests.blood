@@ -1,0 +1,263 @@
+namespace captions.norwegian
+
+fn load() -> captions.bible.Bible needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let b = captions.bible.Bible { lang: .Norwegian }
+    assert b.add("Bibelen 1930", std.sys.Fs.read_text("assets/bibles/NB1930.txt")?)
+    b.finish()
+    b
+}
+
+fn said(b: captions.bible.Bible, text: str, open: Option<captions.refs.Place>) -> str {
+    let out = ""
+    for f in captions.refs.find(b, text, open) {
+        if !out.is_empty() { out.push("; ") }
+        out.push(f.label(.Norwegian))
+    }
+    out
+}
+
+fn written(b: captions.bible.Bible, text: str, open: Option<captions.refs.Place>) -> str {
+    let out = ""
+    let at: u64 = 0
+    for f in captions.refs.find(b, text, open) {
+        out.push(text[at..f.from])
+        out.push(f.written(b, text))
+        at = f.to
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+test "Norwegian references are read however they are said" {
+    provide { std.sys.Host } {
+        let b = load()?
+        for (heard, want) in [
+            ("La oss lese fra Johannes 3:16", "Johannes 3,16")
+            ("Johannes 3,16 er kjent", "Johannes 3,16")
+            ("Johannes kapittel 3 vers 16.", "Johannes 3,16")
+            ("Johannes tre seksten", "Johannes 3,16")
+            ("Vi leser i Johannesevangeliet kapittel 3 vers 16 til 18.", "Johannes 3,16-18")
+            ("første Korinterbrev 13 vers 4 til 7.", "1. Korinter 13,4-7")
+            ("første korinterne kapittel 13 vers 4.", "1. Korinter 13,4")
+            ("Første Mosebok kapittel 1, vers 1", "1. Mosebok 1,1")
+            ("I Andre Mosebok 20 vers 3 står det:", "2. Mosebok 20,3")
+            ("1. Mosebok 1,1", "1. Mosebok 1,1")
+            ("Salme 23 vers 1", "Salme 23,1")
+            ("Salme 119 vers 105", "Salme 119,105")
+            ("Salme hundre og nitten, vers hundre og fem", "Salme 119,105")
+            ("Det siste verset i Johannes 21", "Johannes 21,25")
+            ("de to første versene i salme 23.", "Salme 23,1-2")
+            ("de to siste versene i salme 23.", "Salme 23,5-6")
+            ("første vers i første mosebok.", "1. Mosebok 1,1")
+            ("Romerbrevet kapittel 8 vers 28.", "Romerne 8,28")
+            ("Romerne 8:28.", "Romerne 8,28")
+            ("Johannes første brev kapittel 4 vers 8.", "1. Johannes 4,8")
+            ("1 Johannes 4 vers 8", "1. Johannes 4,8")
+            ("Paulus andre brev til Timoteus, tredje kapittel, vers 16.", "2. Timoteus 3,16")
+            ("Apostlenes gjerninger 238.", "Apostlenes gjerninger 2,38")
+            ("Åpenbaringen 3 vers 20.", "Åpenbaringen 3,20")
+            ("Johannes åpenbaring 3 vers 20.", "Åpenbaringen 3,20")
+            ("Hebreerbrevet 11 vers 1.", "Hebreerne 11,1")
+            ("Jakobs brev kapittel 1 vers 5", "Jakob 1,5")
+            ("Peters første brev kapittel 5 vers 7", "1. Peter 5,7")
+            ("Ordspråkene 3 vers 5 og 6.", "Ordspråkene 3,5-6")
+            ("Esajas 40 vers 31.", "Jesaja 40,31")
+            ("Matteusevangeliet 5 vers 3 til 12.", "Matteus 5,3-12")
+            ("Efeserbrevet 6 fra vers 10 til vers 17.", "Efeserne 6,10-17")
+            ("Efeserne 6 fra vers 10 til og med vers 17.", "Efeserne 6,10-17")
+            ("vers 16 i Johannes 3", "Johannes 3,16")
+            ("Det tredje kapittel i Johannes, det 16. verset.", "Johannes 3; Johannes 3,16")
+            ("Lukas 15 vers 11.", "Lukas 15,11")
+            ("første tessalonikerbrev 5 16 til 18.", "1. Tessaloniker 5,16-18")
+            ("Andre krønikebok 7 vers 14.", "2. Krønikebok 7,14")
+            ("Høysangen 2 vers 4.", "Høysangen 2,4")
+            ("Klagesangene 3 vers 22 og 23.", "Klagesangene 3,22-23")
+            ("Salomos ordspråk 3 vers 5", "Ordspråkene 3,5")
+            ("Judas' brev vers 24", "Judas 1,24")
+            // Names as people say them.
+            ("Lukas sitt evangelium kapittel 2 vers 3", "Lukas 2,3")
+            ("Johannes sitt første brev kapittel 4 vers 8", "1. Johannes 4,8")
+            ("første Peters brev 5 vers 7", "1. Peter 5,7")
+            ("2. Peter 1,21", "2. Peter 1,21")
+            ("Mose første bok kapittel 1 vers 1", "1. Mosebok 1,1")
+            ("Romer brevet 8 vers 28", "Romerne 8,28")
+            ("Romerbrevene kapittel 8 vers 28", "Romerne 8,28")
+            ("evangeliet etter Johannes kapittel 3 vers 16", "Johannes 3,16")
+            ("Salme nummer 23 vers 1", "Salme 23,1")
+            ("Åpenbaringsboken 3 vers 20", "Åpenbaringen 3,20")
+            ("Predikeren 3 vers 1", "Forkynneren 3,1")
+            ("Sakarias 4 vers 6", "Sakarja 4,6")
+            // The beginning and the end.
+            ("Vi kan lese fra begynnelsen i Lukas 5", "Lukas 5,1")
+            ("Vi kan lese fra begynnelse i Lukas 5", "Lukas 5,1")
+            ("Vi leser Lukas 5 fra begynnelsen", "Lukas 5; Lukas 5,1")
+            ("fra begynnelsen av Lukas 5, vers 3", "Lukas 5,3")
+            ("Vi leser fra begynnelsen av Romerbrevet.", "Romerne 1,1")
+            ("på slutten av Lukas 5", "Lukas 5,39")
+            ("I slutten av Lukas sitt evangelium står det", "Lukas 24,53")
+            ("Det er fantastisk å lese i slutten av Romerbrevet angående dette. Der står det i vers 6", "Romerne 16,27; Romerne 16,6")
+            ("i slutten av romene brevene ang. dette, det står det i vers 6", "Romerne 16,27; Romerne 16,6")
+            ("i siste kapittel i Romerbrevet, vers 6", "Romerne 16,6")
+            ("i Romerbrevets siste kapittel, vers 6", "Romerne 16,6")
+            ("det nest siste verset i Johannes 21", "Johannes 21,24")
+            // A number that ends a sentence, before a name that can have one.
+            ("I Romerbrevet 16 vers 6. Salme nummer 23, vers 1.", "Romerne 16,6; Salme 23,1")
+            ("Romerne 8 vers 1. Johannes 3 vers 16.", "Romerne 8,1; Johannes 3,16")
+            ("Johannes 3,16. Salme 23 vers 1.", "Johannes 3,16; Salme 23,1")
+            ("1. Korinter 13 vers 4 til 7. Peters første brev 5 vers 7", "1. Korinter 13,4-7; 1. Peter 5,7")
+            ("Johannes kapittel 3. Vers 16.", "Johannes 3,16")
+            ("Johannes 3. kapittel, vers 16", "Johannes 3,16")
+        ] {
+            let got = said(b, heard, .None)
+            assert got == want
+        }
+    }
+}
+
+test "a Norwegian verse on its own belongs to the open chapter" {
+    provide { std.sys.Host } {
+        let b = load()?
+        let open: Option<captions.refs.Place> = .Some(captions.refs.Place { book: 44, chapter: 10 })
+        for (heard, want) in [
+            ("Og så går vi til vers 9.", "Romerne 10,9")
+            ("I kapittel 4 vers 12 sier han det igjen.", "Romerne 4,12")
+            ("det siste verset i kapittelet", "Romerne 10,21")
+            ("de neste tre årene", "")
+            ("og i neste kapittel leser vi", "Romerne 11")
+            ("Og i neste kapittel, vers 24, leser vi", "Romerne 11,24")
+            ("i forrige kapittel, vers 11", "Romerne 9,11")
+            ("det siste verset i neste kapittel", "Romerne 11,36")
+            ("i neste kapittel, ja, i neste kapittel leser vi", "Romerne 11; Romerne 11")
+            ("i det andre kapittelet, vers 3", "Romerne 2,3")
+            ("det Lukas sier om dette i det andre kapittelet, vers 3", "Lukas 2,3")
+            ("Lukas skriver om dette i andre kapittel, vers tre.", "Lukas 2,3")
+            ("Lukas skriver om dette i kapittel to, vers tre.", "Lukas 2,3")
+            ("i det tjueførste kapittelet i Johannes, vers 25", "Johannes 21,25")
+            ("ifølge Matteus, i det 28. kapittel, vers 19", "Matteus 28,19")
+            ("det profeten Jesaja så, i det sjette kapittel, vers 1", "Jesaja 6,1")
+            ("Paulus skriver til korinterne om dette", "")
+            ("Paulus skriver til efeserne om dette i sjette kapittel, vers 10", "Efeserne 6,10")
+            ("som det står i den 23. salme, vers 4", "Salme 23,4")
+            ("i den tjuetredje salme", "Salme 23")
+            ("vi kan lese i følgende kapittel", "Romerne 11")
+            ("i det følgende kapittelet, vers 3", "Romerne 11,3")
+            ("i kapittelet etter, vers 3", "Romerne 11,3")
+            ("i kapitlet før, vers 3", "Romerne 9,3")
+            ("i samme kapittel, vers 3", "Romerne 10,3")
+            ("i begynnelsen av kapittelet", "Romerne 10,1")
+            ("på slutten av neste kapittel", "Romerne 11,36")
+            ("i det sjette verset", "Romerne 10,6")
+            // A chapter of a book nobody knows is not a verse of this one.
+            ("Tobit 8 vers 28", "")
+            // People, and chapters that are not in a Bible.
+            ("Romerne korsfestet ham i kapittel 5, vers 6", "Romerne 5,6")
+            ("neste kapittel i livet hans", ""), ("vårt neste kapittel som menighet", ""), ("det andre kapittelet i historien om oss", "")
+            ("neste gang vi leser", ""), ("Johannes og Lukas var der", ""), ("Jakob og Johannes sa til ham i kapittel 9, vers 5", "Romerne 9,5")
+        ] {
+            let got = said(b, heard, open)
+            assert got == want
+        }
+        assert said(b, "vers 9", .None) == "" && said(b, "og i neste kapittel leser vi", .None) == ""
+        let mark: Option<captions.refs.Place> = .Some(captions.refs.Place { book: 40, chapter: 3 })
+        assert said(b, "Romerne korsfestet ham i kapittel 15, vers 24", mark) == "Markus 15,24"
+    }
+}
+
+test "Norwegian names and numbers in ordinary talk are left alone" {
+    provide { std.sys.Host } {
+        let b = load()?
+        for s in [
+            "Markus var 40 år gammel", "Johannes og Peter gikk på 3 møter", "brevet til korinterne", "Jakob kommer klokka 7:30"
+            "Matteus den 16. mai", "i Romerne sto det mye", "det var 3 av dem", "Judas var en av de tolv", "en av de første i verden"
+            "Vi har 2 barn og 3 hunder", "Ester er 5 år", "det første jeg gjorde"
+            "Jeg har kommet til dere for 20 år siden", "han hadde to sønner"
+            "I begynnelsen skapte Gud himmelen og jorden", "i begynnelsen av året", "på slutten av dagen", "fra begynnelsen til slutten"
+            "slutten av Jobs liv var god", "slutten av Johannes sitt liv", "slutten av jobben", "til slutt i Lukas sin tid", "det nest siste møtet"
+            "i det tredje verset synger vi", "i det tredje verset av sangen", "siste vers av salmen vi sang"
+            "kapittelet etter at han døde", "i kapittelet før han kom", "de fine romene brevene lå i", "Han leser brevet til mor"
+        ] {
+            let got = said(b, s, .Some(captions.refs.Place { book: 0, chapter: 1 }))
+            assert got == ""
+        }
+    }
+}
+
+test "Norwegian references are written with figures" {
+    provide { std.sys.Host } {
+        let b = load()?
+        for (heard, want) in [
+            ("Slå opp i Johannes kapittel tre, vers seksten, og les", "Slå opp i Johannes 3,16, og les")
+            ("Johannes første brev kapittel 4 vers 8.", "1. Johannes 4,8.")
+            ("Romerbrevet kapittel åtte.", "Romerbrevet 8.")
+            ("Første korinterbrev 13 vers 4", "1. Korinter 13,4")
+            ("Så vers ni", "Så vers 9")
+        ] {
+            let got = written(b, heard, .Some(captions.refs.Place { book: 44, chapter: 10 }))
+            assert got == want
+        }
+    }
+}
+
+test "Norwegian verses are recognised in newer wording than the one here" {
+    provide { std.sys.Host } {
+        let b = load()?
+        assert b.len() == 31169
+        for (heard, want) in [
+            ("For så har Gud elsket verden at han ga sin sønn den enbårne for at hver den som tror på ham ikke skal gå fortapt men ha evig liv", "Johannes 3,16")
+            ("For så høyt har Gud elsket verden at han ga sin Sønn, den enbårne", "Johannes 3,16")
+            ("Herren er min hyrde jeg mangler ingen ting. Han lar meg ligge i grønne enger, han leder meg til vann der jeg finner hvile", "Salme 23,2")
+            ("I begynnelsen skapte Gud himmelen og jorden", "1. Mosebok 1,1")
+            ("alle ting samvirker til gode for dem som elsker Gud", "Romerne 8,28")
+            ("men de som venter på Herren får ny kraft de løfter vingene som ørner", "Jesaja 40,31")
+            ("salige er de fattige i ånden for himmelriket er deres", "Matteus 5,3")
+            ("Jeg er veien, sannheten og livet. Ingen kommer til Faderen uten ved meg", "Johannes 14,6")
+            ("nå er vi samlet her i dag for å synge og be sammen og så skal vi drikke kaffe etterpå", "-")
+        ] {
+            let got = match b.find(b.encode(captions.words.tokens(heard, .Norwegian)), .None) { .Some(m) => b.ref_at(m.first).label(.Norwegian), .None => "-" }
+            assert got == want
+        }
+    }
+}
+
+test "Norwegian verses read aloud in today's spelling are recognised" {
+    provide { std.sys.Host } {
+        let b = load()?
+        let (found, wrong, tried, seed): (u64, u64, u64, u64) = (0, 0, 0, 7)
+        while tried < 300 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let v = seed / 8 % b.len()
+            let words = b.verse_text(0, v).split(" ")
+            if words.len() < 8 { continue }
+            let speech = ""
+            for i in 0..std.num.min(16, words.len()) {
+                // One word in eight is lost.
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                if seed / 65536 % 8 == 0 { continue }
+                speech.push(modern(words[i]))
+                speech.push(" ")
+            }
+            tried += 1
+            if b.find(b.encode(captions.words.tokens(speech, .Norwegian)), .None) is .Some(m) {
+                if m.first <= v + 1 && m.first + 1 >= v { found += 1 } else { wrong += 1 }
+            }
+        }
+        dbg("$found right, $wrong wrong of $tried")
+        assert found * 100 >= tried * 80 && wrong * 100 <= tried * 3
+    }
+}
+
+test "a Norwegian reference said in the speaker's own words stays that way" {
+    provide { std.sys.Host } {
+        let b = load()?
+        let open: Option<captions.refs.Place> = .Some(captions.refs.Place { book: 42, chapter: 3 })
+        for (heard, want) in [
+            ("det Lukas sier i det andre kapittelet, vers 3", "det Lukas sier i det andre kapittelet, vers 3")
+            ("og i neste kapittel, vers 24, leser vi", "og i neste kapittel, vers 24, leser vi")
+            ("Johannes, det tredje kapittel, vers 16", "Johannes 3,16")
+            ("Lukas skriver om det i kapittel to, vers tre", "Lukas skriver om det i kapittel 2, vers 3")
+        ] {
+            let got = written(b, heard, open)
+            assert got == want
+        }
+    }
+}

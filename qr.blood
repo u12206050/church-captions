@@ -1,0 +1,216 @@
+/// QR codes for links: bytes at error correction level M, which survives 15 % damage, up to 106
+/// bytes (versions 1 to 6 of ISO/IEC 18004).
+namespace captions.qr
+
+pub struct Code {
+    pub size: u64
+    /// Row by row; true is dark.
+    dark: Vec<bool>
+    /// Finder patterns and the like, which carry no data.
+    fixed: Vec<bool>
+}
+
+pub fn Code.is_dark(c: Code, x: u64, y: u64) -> bool { c.dark[y * c.size + x] }
+
+priv fn Code.put(mut c: Code, x: u64, y: u64, on: bool) {
+    let at = y * c.size + x
+    c.dark[at] = on
+    c.fixed[at] = true
+}
+
+/// By version: data bytes and error correction bytes in each block, and the number of blocks.
+const SHAPES: [(u64, u64, u64); 6] = [(16, 10, 1), (28, 16, 1), (44, 26, 1), (32, 18, 2), (43, 24, 2), (27, 16, 4)]
+
+/// Multiplies in the field the code's arithmetic uses.
+fn times(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    for i in 0..8u32 {
+        out = (out << 1) ^ ((out >> 7) * 285)
+        if ((b >> (7 - i)) & 1) == 1 { out = out ^ a }
+    }
+    out
+}
+
+/// The error correction bytes for one block.
+fn correction(data: [u8], count: u64) -> Vec<u8> {
+    // The generator, without its leading 1: the product of (x - 2^i).
+    let gen: Vec<u32> = Vec.filled(count, 0)
+    gen[count - 1] = 1
+    let root: u32 = 1
+    for _ in 0..count {
+        for j in 0..count { gen[j] = times(gen[j], root) ^ (if j + 1 < count { gen[j + 1] } else { 0 }) }
+        root = times(root, 2)
+    }
+    let rest: Vec<u32> = Vec.filled(count, 0)
+    for i in 0..data.len() {
+        let lead = data[i].to_u32() ^ rest[0]
+        for j in 0..count { rest[j] = (if j + 1 < count { rest[j + 1] } else { 0 }) ^ times(gen[j], lead) }
+    }
+    rest.map({ r => r.to_u8() })
+}
+
+/// The bytes of the code, with each block's correction, in the order they are laid out.
+fn payload(text: str, version: u64) -> Vec<u8> {
+    let (each, extra, blocks) = SHAPES[version - 1]
+    let total = each * blocks
+    let bits: Vec<bool> = []
+    let push = [(4u32, 4u64), (text.len().to_u32(), 8u64)]
+    for (value, n) in push { for i in 0..n { bits.push(((value >> (n - 1 - i).to_u32()) & 1) == 1) } }
+    for i in 0..text.len() { for j in 0..8u32 { bits.push(((text.byte(i).to_u32() >> (7 - j)) & 1) == 1) } }
+    for _ in 0..4 { if bits.len() < total * 8 { bits.push(false) } }
+    while bits.len() % 8 != 0 { bits.push(false) }
+    let data: Vec<u8> = []
+    for i in 0..bits.len() / 8 {
+        let v: u32 = 0
+        for j in 0..8u64 { v = v * 2 + if bits[i * 8 + j] { 1 } else { 0 } }
+        data.push(v.to_u8())
+    }
+    let pad = 0u64
+    while data.len() < total { data.push(if pad % 2 == 0 { 236 } else { 17 }); pad += 1 }
+    let out: Vec<u8> = []
+    for i in 0..each { for b in 0..blocks { out.push(data[b * each + i]) } }
+    let fixes: Vec<Vec<u8>> = []
+    for b in 0..blocks { fixes.push(correction(data.view_of()[b * each..(b + 1) * each], extra)) }
+    for i in 0..extra { for b in 0..blocks { out.push(fixes[b][i]) } }
+    out
+}
+
+fn flips(mask: u64, x: u64, y: u64) -> bool {
+    let n = match mask {
+        0 => (x + y) % 2
+        1 => y % 2
+        2 => x % 3
+        3 => (x + y) % 3
+        4 => (y / 2 + x / 3) % 2
+        5 => (x * y) % 2 + (x * y) % 3
+        6 => ((x * y) % 2 + (x * y) % 3) % 2
+        _ => ((x + y) % 2 + (x * y) % 3) % 2
+    }
+    n == 0
+}
+
+priv fn Code.finder(mut c: Code, left: u64, top: u64) {
+    // With the light border around it, as far as that is on the code.
+    for dy in 0..9u64 {
+        for dx in 0..9u64 {
+            let (x, y) = (left + dx, top + dy)
+            if x < 1 || y < 1 || x > c.size || y > c.size { continue }
+            let far = std.num.max(if dx > 4 { dx - 4 } else { 4 - dx }, if dy > 4 { dy - 4 } else { 4 - dy })
+            c.put(x - 1, y - 1, far != 2 && far != 4)
+        }
+    }
+}
+
+/// Which mask was used, and the level of correction, in both places.
+priv fn Code.label(mut c: Code, mask: u32) {
+    let rest = mask
+    for _ in 0..10 { rest = (rest << 1) ^ ((rest >> 9) * 1335) }
+    let bits = ((mask << 10) | rest) ^ 21522
+    let n = c.size
+    for i in 0..15u64 {
+        let on = ((bits >> i.to_u32()) & 1) == 1
+        if i < 6 { c.put(8, i, on) } else if i < 8 { c.put(8, i + 1, on) } else if i == 8 { c.put(7, 8, on) } else { c.put(14 - i, 8, on) }
+        if i < 8 { c.put(n - 1 - i, 8, on) } else { c.put(8, n - 15 + i, on) }
+    }
+    c.put(8, n - 8, true)
+}
+
+/// How hard the code would be to read, by the standard's four rules.
+fn trouble(c: Code) -> u64 {
+    let n = c.size
+    let out: u64 = 0
+    for turn in 0..2 {
+        for a in 0..n {
+            let run: u64 = 0
+            let last = false
+            // The last 11 squares, to find what looks like a finder pattern.
+            let seen: u32 = 0
+            for b in 0..n {
+                let on = if turn == 0 { c.is_dark(b, a) } else { c.is_dark(a, b) }
+                if b > 0 && on == last { run += 1 } else { run = 1 }
+                last = on
+                if run == 5 { out += 3 } else if run > 5 { out += 1 }
+                seen = ((seen << 1) & 2047) | (if on { 1 } else { 0 })
+                if b >= 10 && (seen == 1488 || seen == 93) { out += 40 }
+            }
+        }
+    }
+    let dark: u64 = 0
+    for y in 0..n {
+        for x in 0..n {
+            let on = c.is_dark(x, y)
+            if on { dark += 1 }
+            if x + 1 < n && y + 1 < n && c.is_dark(x + 1, y) == on && c.is_dark(x, y + 1) == on && c.is_dark(x + 1, y + 1) == on { out += 3 }
+        }
+    }
+    let part = dark * 100 / (n * n)
+    out + (if part > 50 { part - 50 } else { 50 - part }) / 5 * 10
+}
+
+/// The code for `text`, or `.None` when it is too long.
+pub fn encode(text: str) -> Option<Code> {
+    let version: u64 = 1
+    while version <= 6 {
+        let (each, _, blocks) = SHAPES[version - 1]
+        if text.len() + 2 <= each * blocks { break }
+        version += 1
+    }
+    if version > 6 || text.is_empty() { return .None }
+    let n = 17 + version * 4
+    let c = Code { size: n, dark: Vec.filled(n * n, false), fixed: Vec.filled(n * n, false) }
+    for i in 0..n { c.put(i, 6, i % 2 == 0); c.put(6, i, i % 2 == 0) }
+    c.finder(0, 0)
+    c.finder(n - 7, 0)
+    c.finder(0, n - 7)
+    if version > 1 {
+        for dy in 0..5u64 {
+            for dx in 0..5u64 {
+                let edge = dx == 0 || dy == 0 || dx == 4 || dy == 4
+                c.put(n - 9 + dx, n - 9 + dy, edge || (dx == 2 && dy == 2))
+            }
+        }
+    }
+    c.label(0)
+    // Two columns at a time from the right, up and then down, past the upright timing line.
+    let data = payload(text, version)
+    let at: u64 = 0
+    let right = n - 1
+    let up = true
+    loop {
+        for i in 0..n {
+            for side in 0..2u64 {
+                let (x, y) = (right - side, if up { n - 1 - i } else { i })
+                if c.fixed[y * n + x] { continue }
+                c.dark[y * n + x] = at / 8 < data.len() && ((data[at / 8].to_u32() >> (7 - at % 8).to_u32()) & 1) == 1
+                at += 1
+            }
+        }
+        up = !up
+        if right <= 2 { break }
+        right -= 2
+        if right == 6 { right = 5 }
+    }
+    let best: Option<Code> = .None
+    let least = std.u64.MAX
+    for mask in 0..8u64 {
+        let m = Code { size: n, dark: c.dark.clone(), fixed: c.fixed.clone() }
+        for y in 0..n { for x in 0..n { if !c.fixed[y * n + x] && flips(mask, x, y) { m.dark[y * n + x] = !m.dark[y * n + x] } } }
+        m.label(mask.to_u32())
+        let t = trouble(m)
+        if t < least { least = t; best = .Some(move m) }
+    }
+    best
+}
+
+test "a code has the standard's shape, and long links are refused" {
+    let .Some(c) = encode("https://captions.example.org/abcdefghjk") else { assert false; return }
+    assert c.size == 29
+    // The three finder patterns, their light borders, and the timing line between them.
+    for (x, y) in [(0u64, 0u64), (22, 0), (0, 22), (3, 3), (25, 3), (3, 25)] { assert c.is_dark(x, y) }
+    for (x, y) in [(1u64, 1u64), (7, 0), (0, 7), (21, 0), (0, 21), (7, 7)] { assert !c.is_dark(x, y) }
+    for i in 8..21u64 { assert c.is_dark(i, 6) == (i % 2 == 0) && c.is_dark(6, i) == (i % 2 == 0) }
+    assert correction([32, 91, 11, 120, 209, 114, 220, 77, 67, 64, 236, 17, 236, 17, 236, 17], 10) == [196, 35, 39, 119, 235, 215, 231, 226, 93, 23]
+    let long = ""
+    for _ in 0..107 { long.push("a") }
+    assert encode(long) is .None && encode(long[1..107]) is .Some(_)
+}

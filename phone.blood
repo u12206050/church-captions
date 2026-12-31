@@ -1,0 +1,377 @@
+/// The app without its screen, for phones. It runs on a thread of its own inside the Android or
+/// iPhone app, which sends it short text commands and draws the state it publishes as JSON
+/// (`native/phone.c` is the way in and out). The app also does the recording, because only it can
+/// keep the microphone while another app is in front.
+namespace captions.phone
+
+pub shareable extern service Phone {
+    /// The next command, or -1 when there is none.
+    fn next(mut out: [u8]) -> i64 = "cc_phone_next"
+    fn publish(state: [u8]) = "cc_phone_publish"
+    fn level(level: f32) = "cc_phone_level"
+    /// 0 the speech engine, 1 the models, 2 the Bibles that come with the app, 3 the app's own files.
+    fn dir(which: i32, mut out: [u8]) -> u64 = "cc_phone_dir"
+    /// 0 the language spoken at the start, 1 the one shown: "en" or "no".
+    fn language(which: i32, mut out: [u8]) -> u64 = "cc_phone_language"
+    fn force_cpu() -> i32 = "cc_phone_force_cpu"
+    fn jni_load(vm: u64) -> i32 = "cc_jni_load"
+}
+
+@derive(std.Json)
+struct Line {
+    /// "16", or "2:1" in the chapter after the passage's own.
+    n: str
+    text: str
+    /// Part of the passage, not only near it.
+    inside: bool
+    read: bool
+    now: bool
+}
+
+@derive(std.Json)
+struct Passage {
+    label: str
+    /// The paragraph it was read in, or -1.
+    at: i64
+    lines: Vec<Line>
+}
+
+@derive(std.Json)
+struct Para {
+    i: u64
+    who: u64
+    name: str
+    /// The user gave this name.
+    named: bool
+    /// Someone else spoke before this.
+    head: bool
+    text: str
+}
+
+@derive(std.Json)
+struct Earlier { i: u64, label: str }
+
+@derive(std.Json)
+struct Screen {
+    /// "loading", "ready", "listening" or "broken".
+    status: str
+    trouble: str
+    backend: str
+    /// Something was said in another language, and the interpreter has yet to come.
+    waiting: bool
+    /// There is more than one person to tell apart, or someone has a name.
+    naming: bool
+    paragraphs: Vec<Para>
+    /// Older paragraphs were left out.
+    more: bool
+    latest: Vec<Para>
+    card: Option<Passage>
+    picked: bool
+    passages: Vec<Passage>
+    earlier: Vec<Earlier>
+    /// As it is chosen, and as it is called.
+    translation: str
+    translations: Vec<str>
+    titles: Vec<str>
+    /// "en" or "no".
+    spoken: str
+    shown: str
+    /// Goes up when the whole transcript has been written to "transcript.txt", and when a typed
+    /// reference was not found.
+    exported: u64
+    not_found: u64
+}
+
+struct Core {
+    session: captions.session.Session = captions.session.Session {}
+    status: str = "loading"
+    trouble: str = ""
+    silent: bool = false
+    backend: str = ""
+    translation: str = "KJV"
+    bibel: str = "NB1930"
+    spoken: captions.language.Language = captions.language.Language.English
+    shown: captions.language.Language = captions.language.Language.English
+    translating: bool = false
+    live_at: u64 = 0
+    sentences: u64 = 3
+    all: bool = false
+    picked: Option<captions.session.Citation> = .None
+    exported: u64 = 0
+    not_found: u64 = 0
+}
+
+/// Paragraphs sent to the screen unless it asks for all of them.
+const RECENT: u64 = 60
+
+fn Core.tr(c: Core) -> u64 {
+    let b = c.session.on_show()
+    let name = if b.lang is .Norwegian { c.bibel.clone() } else { c.translation.clone() }
+    b.translations.find_index({ t => t.name == name }) ?? 0
+}
+
+fn Core.t(c: Core, english: str, norwegian: str) -> str { c.shown.say(english, norwegian) }
+
+fn Core.para(c: Core, i: u64, first: bool, from: u64) -> Para {
+    let t = c.session.transcript
+    let p = t.paragraphs[i]
+    Para {
+        i, who: p.speaker, name: t.name(p.speaker), named: !t.given_name(p.speaker).is_empty()
+        head: first || !t.same_person(p.speaker, t.paragraphs[i - 1].speaker)
+        text: if from > p.from { t.shown_from(from, p.to) } else { p.text.clone() }
+    }
+}
+
+/// A passage with `more` verses around it.
+fn Core.passage(c: Core, x: captions.session.Citation, more: u64) -> Passage {
+    let lines: Vec<Line> = []
+    for l in c.session.lines(x, c.tr(), more) {
+        let text = if l.text.is_empty() { c.t("This verse is not in this translation.", "Dette verset er ikke med i denne oversettelsen.") } else { l.text.clone() }
+        lines.push(Line { n: l.number.clone(), text: move text, inside: l.inside, read: l.read, now: l.now })
+    }
+    let at = c.session.transcript.paragraphs.find_index({ p =>
+        p.to > p.from && x.t1 >= c.session.transcript.words[p.from].t0 && x.t1 <= c.session.transcript.words[p.to - 1].t1
+    })
+    Passage { label: c.session.label(x), at: if at is .Some(i) && x.t1 >= 0 { i.to_i64() } else { -1 }, lines: move lines }
+}
+
+fn Core.screen(c: Core) -> Screen {
+    let t = c.session.transcript
+    let count = t.paragraphs.len()
+    let first = if c.all { 0 } else { count.saturating_sub(RECENT) / 20 * 20 }
+    let from = t.last_sentences(c.sentences)
+    let tail = t.paragraphs.find_index({ x => x.to > from }) ?? count
+    let paragraphs: Vec<Para> = []
+    for i in first..count { paragraphs.push(c.para(i, i == first, 0)) }
+    let latest: Vec<Para> = []
+    for i in tail..count { latest.push(c.para(i, i == tail, from)) }
+
+    let n = c.session.verses.len()
+    let current = c.session.current()
+    let shown: Option<captions.session.Citation> = if c.picked is .Some(p) { .Some(p) } else if current is .Some(x) { .Some(x.0) } else { .None }
+    let passages: Vec<Passage> = []
+    let earlier: Vec<Earlier> = []
+    let seen: Vec<str> = []
+    if current is .Some(x) { seen.push(c.session.label(x.0)) }
+    let k = n
+    while k > 0 {
+        k -= 1
+        let x = c.session.verses[k]
+        let p = c.passage(x, 0)
+        if p.at < first.to_i64() { break }
+        passages.push(move p)
+    }
+    k = if current is .Some(x) { x.1 } else { 0 }
+    while k > 0 && earlier.len() < 12 {
+        k -= 1
+        let label = c.session.label(c.session.verses[k])
+        if seen.contains(label) { continue }
+        seen.push(label.clone())
+        earlier.push(Earlier { i: k, label: move label })
+    }
+    Screen {
+        status: c.status.clone(), trouble: c.trouble.clone(), backend: c.backend.clone()
+        waiting: c.status == "listening" && c.session.skipping()
+        naming: t.voices() > 1 || t.paragraphs.any({ x => !t.given_name(x.speaker).is_empty() })
+        paragraphs: move paragraphs, more: first > 0, latest: move latest
+        card: if shown is .Some(x) { .Some(c.passage(x, 8)) } else { .None }
+        picked: c.picked is .Some(_), passages: move passages, earlier: move earlier
+        translation: if c.session.bible.is_empty() { c.translation.clone() } else { c.session.on_show().translations[c.tr()].name.clone() }
+        translations: c.session.on_show().translations.map({ t => t.name.clone() })
+        titles: c.session.on_show().translations.map({ t => captions.bible.title(t.name) })
+        spoken: c.spoken.code(), shown: c.shown.code()
+        exported: c.exported, not_found: c.not_found
+    }
+}
+
+fn Core.heard(mut c: Core, move e: captions.listener.Event) {
+    match move e {
+        .Ready { backend } => { c.backend = move backend; if c.status == "loading" { c.status = "ready" } }
+        .Failed { message } => { c.status = "broken"; c.trouble = move message }
+        .Speaking { language, at } => c.session.transcript.speak(language, at)
+        .NoSpeech { language } => {
+            c.trouble = c.t("The file for ${language.name()} speech is not on this phone yet.", "Filen for ${language.name().lower()} tale er ikke på denne telefonen ennå.")
+            c.spoken = language.other()
+        }
+        .Devices { .. } => {}
+        .Level { level } => if c.silent && level > 0.0 { c.silent = false; c.trouble = "" }
+        .Silent => { c.silent = true; c.trouble = c.t("No sound is coming in. Another app may be using the microphone, or Church Captions may not be allowed to use it.", "Det kommer ingen lyd. En annen app bruker kanskje mikrofonen, eller Church Captions får ikke bruke den.") }
+        .Heard { from, words, keep_open, .. } => { let _ = c.session.hear(from, move words, keep_open) }
+        .Turns { from, turns } => c.session.set_turns(from, turns)
+        .Stopped { message } => { if c.status == "listening" { c.status = "ready" }; c.trouble = move message }
+    }
+}
+
+fn Core.translated(mut c: Core, d: captions.translator.Done) {
+    c.translating = false
+    if d.problem is .None { c.session.transcript.translated_to(d.job, d.text); return }
+    c.session.transcript.show(c.shown, false)
+    c.trouble = if d.problem is .NoLanguage {
+        c.t("The languages for translating are not on this phone yet. Until then you see what is said.", "Språkene for oversettelse er ikke på denne telefonen ennå. Fram til da ser du det som blir sagt.")
+    } else { c.t("This phone cannot translate. You see what is said.", "Denne telefonen kan ikke oversette. Du ser det som blir sagt.") }
+}
+
+/// "name 2 Anna" as "name" and "2 Anna".
+fn halves(s: str) -> (str, str) {
+    try {
+        let p = std.text.split_once(s, " ")?
+        (p.before.clone(), p.after.clone())
+    } catch { std.NotFound { .. } => (s.clone(), "") }
+}
+
+/// Carries out one command. False when it was "quit".
+fn Core.obey(mut c: Core, line: str, commands: std.sync.Channel<captions.listener.Command>, wishes: std.sync.Channel<captions.library.Wish>, files: str) -> bool needs { std.sys.Fs } {
+    let (verb, rest) = halves(line)
+    match verb {
+        "quit" => return false
+        "start" | "play" => if c.status == "ready" {
+            c.trouble = ""
+            c.status = "listening"
+            let _ = commands.try_send(.Start { source: if verb == "play" { captions.engine.FILE } else { captions.engine.MICROPHONE }, device: -1, path: move rest })
+        }
+        "stop" => { let _ = commands.try_send(.Stop) }
+        "quiet" => { let _ = commands.try_send(.Quiet { on: rest == "1" }) }
+        "clear" => { c.session.clear(); c.picked = .None; c.all = false; let _ = commands.try_send(.Reset) }
+        "translation" => if captions.session.is_norwegian(rest) { c.bibel = move rest } else { c.translation = move rest }
+        "spoken" | "shown" => {
+            let to = captions.language.from_code(rest) ?? .English
+            c.trouble = ""
+            if verb == "spoken" { c.spoken = to; let _ = commands.try_send(.Speak { language: to }) } else { c.shown = to }
+            c.session.transcript.show(c.shown, true)
+            let _ = wishes.try_send(captions.library.Wish { spoken: c.spoken, shown: c.shown })
+        }
+        "english" => { c.session.set_english_only(rest == "1"); let _ = commands.try_send(.Interpreted { on: rest == "1" }) }
+        "sentences" => c.sentences = std.num.clamp(std.num.parse_u64(rest) ?? 3, 1, 8)
+        "all" => c.all = true
+        "recent" => c.all = false
+        "latest" => c.picked = .None
+        "show" => {
+            let i = std.num.parse_u64(rest) ?? std.u64.MAX
+            if i < c.session.verses.len() { c.picked = .Some(c.session.verses[i]) }
+        }
+        "step" => {
+            let from: Option<captions.session.Citation> = if c.picked is .Some(p) { .Some(p) } else if c.session.current() is .Some(x) { .Some(x.0) } else { .None }
+            if from is .Some(x) {
+                let at = if rest == "back" { x.now.saturating_sub(1) } else { std.num.min(x.now + 1, c.session.bible.len() - 1) }
+                c.picked = .Some(captions.session.Citation { first: at, last: at, now: at, t0: -1, t1: -1, read: false })
+            }
+        }
+        "find" => if c.session.lookup(rest) is .Some(x) { c.picked = .Some(x) } else { c.not_found += 1 }
+        // "name 2 Anna" renames a voice, "only 14 Anna" one paragraph.
+        "name" | "only" => {
+            let (which, name) = halves(rest)
+            let i = std.num.parse_u64(which) ?? std.u64.MAX
+            if verb == "only" { if i < c.session.transcript.paragraphs.len() { c.session.transcript.reassign(i, name) } }
+            else if c.session.transcript.paragraphs.any({ x => x.speaker == i }) { c.session.transcript.rename(i, name) }
+        }
+        // The user added a Bible.
+        "reload" => { let _ = wishes.try_send(captions.library.Wish { spoken: c.spoken, shown: c.shown }) }
+        "export" => {
+            std.sys.Fs.write_atomic("$files/transcript.txt", c.session.transcript.to_text()) ?? ()
+            c.exported += 1
+        }
+        _ => {}
+    }
+    true
+}
+
+fn folder(which: i32) -> str needs { Phone } {
+    let raw: [u8; 2048] = [0; 2048]
+    let n = Phone.dir(which, mut raw)
+    raw[0..n].to_str() ?? ""
+}
+
+fn language(which: i32) -> captions.language.Language needs { Phone } {
+    let raw: [u8; 8] = [0; 8]
+    let n = Phone.language(which, mut raw)
+    captions.language.from_code(raw[0..n].to_str() ?? "") ?? .English
+}
+
+/// Runs until the command "quit".
+fn go() needs { std.sys.Fs, std.tasks.Tasks, captions.engine.Native, Phone } {
+    let files = folder(3)
+    let bibles: Vec<str> = [folder(2), "$files/bibles"]
+    let setup = captions.listener.Setup { engine_dirs: [folder(0)], models: [folder(1)], force_cpu: Phone.force_cpu() == 1, spoken: language(0) }
+    let commands: std.sync.Channel<captions.listener.Command> = std.sync.Channel.new(64)
+    let events: std.sync.Channel<captions.listener.Event> = std.sync.Channel.new(0)
+    let library: std.sync.Channel<captions.session.Session> = std.sync.Channel.new(0)
+    let wishes: std.sync.Channel<captions.library.Wish> = std.sync.Channel.new(0)
+    let jobs: std.sync.Channel<captions.transcript.Job> = std.sync.Channel.new(4)
+    let translated: std.sync.Channel<captions.translator.Done> = std.sync.Channel.new(0)
+    let c = Core { spoken: language(0), shown: language(1) }
+    c.session.transcript.speak(c.spoken, 0)
+    c.session.transcript.show(c.shown, true)
+    let _ = wishes.try_send(captions.library.Wish { spoken: c.spoken, shown: c.shown })
+    scope {
+        let listener = fork { captions.listener.run(setup, commands, events) }
+        let loader = fork { captions.library.run(bibles, wishes, library) }
+        let translator = fork { captions.translator.run(jobs, translated) }
+        let raw: Vec<u8> = Vec.filled(4096, 0)
+        let changed = true
+        let on = true
+        while on {
+            if changed { Phone.publish(std.bytes.of_str(std.json.encode(c.screen()))) }
+            changed = false
+            // Everything that has come in, waiting a moment when there is nothing.
+            let wait: u64 = 40000000
+            loop {
+                let e = match events.recv_timeout(wait) { .Ok(e) => e, .Err(_) => break }
+                wait = 0
+                if e is .Level { level } { Phone.level(level); if !c.silent { continue } }
+                c.heard(move e)
+                changed = true
+            }
+            if library.try_recv() is .Ok(s) {
+                let ready = s.clone()
+                ready.take_over(mut c.session)
+                // What was picked by hand is a place in the Bible from before.
+                if ready.bible.lang != c.session.bible.lang { c.picked = .None }
+                c.session = move ready
+                changed = true
+            }
+            loop {
+                let d = match translated.try_recv() { .Ok(d) => d, .Err(_) => break }
+                c.translated(d)
+                changed = true
+            }
+            // Nobody sees the live sentence while the phone is put away.
+            if !c.translating {
+                let now = captions.engine.Native.now_ms()
+                let live = now - c.live_at >= 1000
+                if live { c.live_at = now }
+                if c.session.transcript.to_translate(live) is .Some(j) { c.translating = true; let _ = jobs.try_send(j.clone()) }
+            }
+            while on {
+                let n = Phone.next(mut raw)
+                if n < 0 { break }
+                on = c.obey(raw[0..n.to_u64()].to_str() ?? "", commands, wishes, files)
+                changed = true
+            }
+        }
+        let _ = commands.try_send(.Quit)
+        std.sync.Channel.close(wishes)
+        std.sync.Channel.close(jobs)
+        translator.join_ok()
+        loader.join_ok()
+        listener.join_ok()
+    }
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move library)
+    std.sync.Channel.release(move wishes)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move translated)
+}
+
+/// The way in for `native/phone.c`. Returns 1 when it ended as asked.
+@export("captions_phone_run")
+pub fn run() -> i32 {
+    provide { std.sys.Host, std.tasks.PoolTasks, captions.engine.Native, Phone } { go() }
+    1
+}
+
+/// Android calls this when it loads the library.
+@export("JNI_OnLoad")
+pub fn jni_on_load(vm: u64, _reserved: u64) -> i32 {
+    provide { Phone } { Phone.jni_load(vm) }
+}

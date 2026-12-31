@@ -1,0 +1,147 @@
+/// Uses what is being talked about to repair what was heard. The speech model takes no hints, so
+/// this runs on its output: words that sound like the verse being read, and Bible names that came
+/// out misspelt. Anything uncertain is left exactly as heard.
+namespace captions.correct
+
+/// A rough sound of a word: its first letter and the consonants after it, with silent letters and
+/// same-sounding spellings folded. "weight" and "wait" are both "wt".
+pub fn sound(word: str) -> str {
+    let w = captions.words.plain(word)
+    let out = ""
+    let n = w.len()
+    let i: u64 = 0
+    while i < n {
+        let c = w.byte(i)
+        let next = if i + 1 < n { w.byte(i + 1) } else { 0 }
+        let code: u8 = c
+        let skip: u64 = 1
+        if c == 103 && next == 104 { i += 2; continue }                          // gh
+        if i == 0 && (c == 107 || c == 103) && next == 110 { i += 1; continue }    // kn, gn
+        if i == 0 && c == 119 && next == 114 { i += 1; continue }                  // wr
+        if c == 112 && next == 104 { code = 102; skip = 2 }                        // ph -> f
+        else if c == 99 && next == 107 { code = 107; skip = 2 }                    // ck
+        else if c == 99 { code = if next == 101 || next == 105 || next == 121 { 115 } else { 107 } } // c -> s, k
+        else if c == 113 { code = 107 }                                            // q -> k
+        else if c == 122 { code = 115 }                                            // z -> s
+        else if c == 97 || c == 101 || c == 105 || c == 111 || c == 117 || c == 121 || c == 104 {
+            if i > 0 { i += 1; continue }
+            if c != 104 { code = 97 }
+        }
+        if out.is_empty() || out.byte(out.len() - 1) != code { out.push_byte(code) }
+        i += skip
+    }
+    out
+}
+
+/// Close enough in sound or spelling to be one word heard as the other.
+pub fn alike(heard: str, printed: str, lang: captions.language.Language = .English) -> bool {
+    let a = captions.words.plain(heard, lang)
+    let c = captions.words.plain(printed, lang)
+    if a.len() < 3 || c.len() < 3 { return false }
+    // The rules for sounds are those of English spelling.
+    if lang is .English && sound(a) == sound(c) { return true }
+    let room = std.num.max(a.len(), c.len()) / 4
+    if room == 0 || a.byte(0) != c.byte(0) { return false }
+    std.text.damerau_levenshtein(a, c, room) is .Some(_)
+}
+
+/// `word` in place of `heard`, keeping the punctuation around it and a sentence's capital.
+pub fn dress(heard: str, word: str) -> str {
+    let from: u64 = 0
+    while from < heard.len() && !captions.words.is_word_byte(heard.byte(from)) { from += 1 }
+    let to = heard.len()
+    while to > from && !captions.words.is_word_byte(heard.byte(to - 1)) { to -= 1 }
+    let out = heard[0..from].clone()
+    let first = if from < heard.len() { heard.byte(from) } else { 0 }
+    let c = word.byte(0)
+    if first >= 65 && first <= 90 && c >= 97 && c <= 122 {
+        out.push_byte(c - 32)
+        out.push(word[1..word.len()])
+    } else {
+        out.push(word)
+    }
+    out.push(heard[to..heard.len()])
+    out
+}
+
+/// Repairs words inside a recognised passage. Returns how many changed.
+pub fn fix_quote(b: captions.bible.Bible, mut words: Vec<str>, m: captions.bible.Match) -> u64 {
+    let speech: Vec<u32> = []
+    for w in words {
+        let t = captions.words.tokens(w, b.lang)
+        // One id per displayed word, so positions line up.
+        let ids = b.encode(t)
+        speech.push(if ids.len() == 1 { ids[0] } else { std.u32.MAX })
+    }
+    let changed: u64 = 0
+    for d in b.differences(speech, m) {
+        let (at, printed) = d
+        let norm = captions.words.norm(words[at], b.lang)
+        // The speaker may be reading a different translation: keep any word one of them uses.
+        if b.verse_uses(m.first, norm) || !alike(words[at], printed, b.lang) { continue }
+        // Newer Bibles in Norwegian are not here to compare with, so a word that exists stays.
+        if b.lang is .Norwegian && b.knows(norm) { continue }
+        let word = if b.lang is .Norwegian { captions.norwegian.modern(printed) } else { printed.clone() }
+        let next = dress(words[at], if is_name(b, word) { word.clone() } else { lower(word) })
+        if next == words[at] { continue }
+        words[at] = move next
+        changed += 1
+    }
+    changed
+}
+
+priv fn is_name(_b: captions.bible.Bible, printed: str) -> bool {
+    let c = printed.byte(0)
+    if c < 65 || c > 90 { return false }
+    // Reverent capitals (He, Me, Your) and sentence starts are the translation's, not the speech's.
+    printed == "God" || printed == "Lord" || printed == "LORD" || printed == "Jesus" || printed == "Christ" || printed == "Spirit" || printed.len() > 5
+}
+
+priv fn lower(w: str) -> str {
+    let c = w.byte(0)
+    if c < 65 || c > 90 { return w.clone() }
+    let out = ""
+    out.push_byte(c + 32)
+    out.push(w[1..w.len()])
+    out
+}
+
+/// Repairs one misspelt Bible name, such as "Nebuchadnezer". Only words that start with a capital
+/// and that no Bible contains are considered, and only when a single name is close.
+pub fn fix_name(b: captions.bible.Bible, names: [str], keep: [str], heard: str) -> Option<str> {
+    let from: u64 = 0
+    while from < heard.len() && !captions.words.is_word_byte(heard.byte(from)) { from += 1 }
+    let to = heard.len()
+    while to > from && !captions.words.is_word_byte(heard.byte(to - 1)) { to -= 1 }
+    let core = heard[from..to].clone()
+    let tail = ""
+    if core.ends_with("'s") { tail = "'s"; core = core[0..core.len() - 2].clone() }
+    else if core.ends_with("’s") { tail = "’s"; core = core[0..core.len() - 4].clone() }
+    if core.len() < 6 || core.byte(0) < 65 || core.byte(0) > 90 || b.knows(captions.words.norm(core, b.lang)) { return .None }
+    for k in keep { if k.contains(core) { return .None } }
+    let room: u64 = if core.len() < 8 { 1 } else { 2 }
+    let best: Option<str> = .None
+    let distance = room + 1
+    let tied = false
+    for n in names {
+        if n.byte(0) != core.byte(0) || n.len() + room < core.len() || core.len() + room < n.len() { continue }
+        if std.text.damerau_levenshtein(core, n, room) is .Some(d) {
+            if d < distance { distance = d; best = .Some(n.clone()); tied = false }
+            else if d == distance { tied = true }
+        }
+    }
+    if tied { return .None }
+    let .Some(n) = best else { return .None }
+    .Some("${heard[0..from]}$n$tail${heard[to..heard.len()]}")
+}
+
+test "words that sound the same are alike" {
+    assert alike("weight", "wait") && alike("prophet", "profit") && alike("rode", "road")
+    assert alike("isaiah", "isiah")
+    assert !alike("house", "mouse") && !alike("love", "faith") && !alike("begotten", "beginning")
+}
+
+test "a replacement keeps punctuation and a sentence's capital" {
+    assert dress("Weight,", "wait") == "Wait,"
+    assert dress("\"weight", "wait") == "\"wait"
+}

@@ -1,0 +1,210 @@
+/// What readers get, checked by keeping a page the way `assets/viewer.html` does.
+namespace captions.share_tests
+
+fn words(text: str, from: i64) -> Vec<captions.transcript.Word> {
+    let at = from
+    let out: Vec<captions.transcript.Word> = []
+    for w in text.split(" ") { out.push(captions.transcript.Word { text: w.clone(), t0: at, t1: at + 280 }); at += 300 }
+    out
+}
+
+fn say(mut x: captions.session.Session, text: str, from: i64) { let _ = x.hear(from, words(text, from), from) }
+
+fn news(mut s: captions.share.Share, x: captions.session.Session) -> str { s.news(x, 0, true, "live") }
+
+test "only what changed is sent, and counted the way the page counts" {
+    let x = captions.session.Session.new(captions.bible.Bible {})
+    let s = captions.share.Share {}
+    s.begin(x)
+    say(mut x, "Blåbær 😀 og", 0)
+    let first = news(mut s, x)
+    assert first.contains("\"k\":0") && first.contains("Blåbær 😀 og") && first.contains("\"s\":\"live\"")
+    assert news(mut s, x) == ""
+    say(mut x, "Blåbær 😀 og fløte", 0)
+    let next = news(mut s, x)
+    // Six letters, a space, a face that counts for two, a space and two letters.
+    assert next.contains("\"k\":12") && next.contains("\"t\":\" fløte\"") && !next.contains("Blåbær")
+    assert s.whole().contains("Blåbær 😀 og fløte") && s.whole().contains("\"all\":true")
+}
+
+test "nothing said before sharing began, or during a pause, is sent" {
+    let x = captions.session.Session.new(captions.bible.Bible {})
+    let s = captions.share.Share {}
+    say(mut x, "Secret before.", 0)
+    s.begin(x)
+    say(mut x, "Welcome everyone.", 10000)
+    assert !news(mut s, x).contains("Secret") && s.whole().contains("Welcome everyone.") && !s.whole().contains("Secret")
+    s.pause(x)
+    say(mut x, "Private matter.", 20000)
+    let paused = news(mut s, x)
+    assert paused.contains("\"s\":\"paused\"") && !paused.contains("Private") && !s.whole().contains("Private")
+    s.go_on(x)
+    // Still on its way when the pause ended.
+    say(mut x, "Private matter. Amen.", 20000)
+    say(mut x, "Let us sing.", 30000)
+    let after = news(mut s, x)
+    assert !after.contains("Private") && !after.contains("Amen") && !s.whole().contains("Private")
+    assert s.whole().contains("Let us sing.") && s.whole().contains("Welcome everyone.")
+}
+
+test "a cleared transcript is cleared for readers, and the pause goes on" {
+    let x = captions.session.Session.new(captions.bible.Bible {})
+    let s = captions.share.Share {}
+    s.begin(x)
+    say(mut x, "Good morning.", 50000)
+    let _ = news(mut s, x)
+    s.pause(x)
+    x = captions.session.Session.new(captions.bible.Bible {})
+    s.forget()
+    say(mut x, "Still private.", 0)
+    let m = news(mut s, x)
+    assert !m.contains("private") && !s.whole().contains("private") && !s.whole().contains("Good morning")
+    s.go_on(x)
+    say(mut x, "Hello again.", 9000)
+    let _ = news(mut s, x)
+    assert s.whole().contains("Hello again.") && !s.whole().contains("private")
+}
+
+test "set-up codes" {
+    let ok = captions.share.relay_from("  https://captions.example.org/#abcDEF123-_x \n")
+    assert ok is .Some(r) && r.at == "https://captions.example.org" && r.key == "abcDEF123-_x"
+    for bad in ["", "https://a.org", "http://a.org#abcdefghij", "https://a.org#short", "https://a.org#has space in it", "#abcdefghij"] {
+        assert captions.share.relay_from(bad) is .None
+    }
+}
+
+/// Translates everything there is, by putting it in capitals.
+fn translate(mut x: captions.session.Session) {
+    for _ in 0..50 {
+        let j = match x.transcript.to_translate(true) { .Some(j) => captions.transcript.Job { t0: j.t0, source: j.source.clone(), from: j.from, to: j.to }, .None => break }
+        x.transcript.translated_to(j, j.source.upper())
+    }
+}
+
+test "translated text leaves out every sentence that touches a pause" {
+    let x = captions.session.Session.new(captions.bible.Bible {})
+    x.transcript.speak(.Norwegian, 0)
+    x.transcript.show(.English, true)
+    let s = captions.share.Share {}
+    s.begin(x)
+    say(mut x, "Vi skal be.", 0)
+    translate(mut x)
+    let first = news(mut s, x)
+    assert first.contains("VI SKAL BE.") && first.contains("\"l\":\"en\"")
+    s.pause(x)
+    say(mut x, "Dette er hemmelig og", 1000)
+    s.go_on(x)
+    // The sentence goes on after the pause, and so does the paragraph.
+    say(mut x, "Dette er hemmelig og meget privat for alle som er her i dag. Da synger vi.", 1000)
+    translate(mut x)
+    let _ = news(mut s, x)
+    let all = s.whole()
+    assert x.transcript.paragraphs[0].text.contains("HEMMELIG")
+    assert all.contains("VI SKAL BE.") && all.contains("DA SYNGER VI.") && !all.contains("HEMMELIG") && !all.contains("PRIVAT")
+}
+
+test "the tunnel's address is shown once it can be used" {
+    let t = captions.link.Said {}
+    t.hear("INF Thank you for trying Cloudflare Tunnel. (https://www.cloudflare.com/website-terms/)\nERR Post \"https://api.trycloudflare.com/tunnel\": timeout\n", 1000)
+    assert t.at.is_empty() && !t.works(90000)
+    t.hear("INF |  https://four-random-wo", 2000)
+    assert t.at.is_empty()
+    t.hear("rds-here.trycloudflare.com      |\n", 2100)
+    assert t.at == "https://four-random-words-here.trycloudflare.com" && !t.works(9000)
+    t.hear("INF Registered tunnel connection connIndex=0 location=jnb01 protocol=quic\n", 3000)
+    assert !t.works(12000) && t.works(13000)
+    // The internet went away. The address stays, and works again afterwards.
+    t.hear("WRN Connection terminated error=timeout connIndex=0\nINF Retrying connection in up to 2s connIndex=0\n", 60000)
+    assert !t.works(500000)
+    t.hear("INF Registered tunnel connection connIndex=0\nINF https://other-words.trycloudflare.com\n", 600000)
+    assert !t.works(605000) && t.works(610000) && t.at == "https://four-random-words-here.trycloudflare.com"
+}
+
+test "the link to hand out is the relay's, the tunnel's or the one of the church Wi-Fi" {
+    let s = captions.share.Share { code: "abcdefghjk", church: "http://192.168.1.20:8080/abcdefghjk", tool: "/bin/cloudflared" }
+    assert s.best() == s.church && !s.by_tunnel()
+    s.wide = true
+    s.online = .Connecting
+    assert s.by_tunnel() && s.best() == ""
+    s.tunnel = "https://some-words.trycloudflare.com"
+    s.online = .Up
+    assert s.best() == "https://some-words.trycloudflare.com/abcdefghjk"
+    s.relay = captions.share.relay_from("https://captions.example.org#abcdefghijkl") ?? captions.share.Relay {}
+    assert !s.by_tunnel() && s.best() == "https://captions.example.org/abcdefghjk"
+}
+
+fn kjv() -> captions.bible.Bible needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let b = captions.bible.Bible {}
+    assert b.add("KJV", std.sys.Fs.read_text("assets/bibles/KJV.txt")?)
+    b.finish()
+    b
+}
+
+fn card(x: captions.session.Session) -> str { if x.current() is .Some(c) { x.label(c.0) } else { "" } }
+
+test "readers see the card turn to the next chapter, but not during a pause" {
+    provide { std.sys.Host } {
+        let x = captions.session.Session.new(kjv()?)
+        let s = captions.share.Share {}
+        s.begin(x)
+        say(mut x, "Turn to John 3 verse 16.", 0)
+        let first = news(mut s, x)
+        assert first.contains("\"label\":\"John 3:16\"") && first.contains("\"n\":\"16\"") && first.contains("\"now\":true")
+        say(mut x, "And in the next chapter we meet a woman at the well.", 10000)
+        assert news(mut s, x).contains("\"label\":\"John 4:1\"")
+        s.pause(x)
+        say(mut x, "Now at the end of Romans there is something private.", 20000)
+        assert card(x) == "Romans 16:27"
+        assert !news(mut s, x).contains("\"v\"") && s.whole().contains("John 4:1") && !s.whole().contains("Romans")
+        s.go_on(x)
+        assert !news(mut s, x).contains("\"v\"") && !s.whole().contains("Romans")
+        say(mut x, "Let us turn to Romans 8 verse 28.", 40000)
+        assert news(mut s, x).contains("\"label\":\"Romans 8:28\"")
+    }
+}
+
+test "of a reading that began during a pause only the verse of now is shown" {
+    provide { std.sys.Host } {
+        let x = captions.session.Session.new(kjv()?)
+        let s = captions.share.Share {}
+        s.begin(x)
+        say(mut x, "Welcome.", 0)
+        s.pause(x)
+        say(mut x, "Turn to John 3 verse 16. For God so loved the world, that he gave his only begotten Son, that whosoever believeth in him should not perish, but have everlasting life.", 10000)
+        let _ = news(mut s, x)
+        s.go_on(x)
+        say(mut x, "For God sent not his Son into the world to condemn the world; but that the world through him might be saved.", 25000)
+        let all = news(mut s, x)
+        assert card(x) == "John 3:16-17"
+        assert all.contains("\"label\":\"John 3:17\"") && !all.contains("John 3:16")
+    }
+}
+
+test "a passage named just before sharing began is not sent" {
+    provide { std.sys.Host } {
+        for text in ["Turn to John 3 verse 16.", "Turn to John 3 verse 16. And in the next chapter."] {
+            let x = captions.session.Session.new(kjv()?)
+            say(mut x, text, 0)
+            assert card(x) != ""
+            let s = captions.share.Share {}
+            s.begin(x)
+            assert !news(mut s, x).contains("John") && s.whole().contains("\"v\":null")
+            // The same words, heard once more and a little later.
+            let _ = x.hear(0, words(text, 200), 0)
+            assert card(x) != "" && !news(mut s, x).contains("John") && s.whole().contains("\"v\":null")
+            say(mut x, "Let us turn to Romans 8 verse 28.", 20000)
+            assert news(mut s, x).contains("\"label\":\"Romans 8:28\"")
+        }
+    }
+}
+
+test "a verse named just before a pause is still sent" {
+    provide { std.sys.Host } {
+        let x = captions.session.Session.new(kjv()?)
+        let s = captions.share.Share {}
+        s.begin(x)
+        say(mut x, "Turn to John 3 verse 16.", 0)
+        s.pause(x)
+        assert news(mut s, x).contains("\"label\":\"John 3:16\"")
+    }
+}

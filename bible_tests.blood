@@ -1,0 +1,62 @@
+namespace captions.bible
+
+fn load() -> Bible needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let b = Bible {}
+    for n in ["KJV", "BSB", "WEB"] { assert b.add(n, std.sys.Fs.read_text("assets/bibles/$n.txt")?) }
+    b.finish()
+    b
+}
+
+fn heard(b: Bible, speech: str) -> str {
+    match b.find(b.encode(captions.words.tokens(speech)), .None) {
+        .Some(m) => b.ref_at(m.first).label()
+        .None => "-"
+    }
+}
+
+test "three Bibles load and verses read back cleanly" {
+    provide { std.sys.Host } {
+        let b = load()?
+        assert b.len() == 31102 && b.translations.len() == 3
+        let v = b.index_of(Ref { book: 42, chapter: 3, verse: 16 }) ?? 0
+        assert b.ref_at(v).label() == "John 3:16"
+        assert b.verse_text(0, v).starts_with("For God so loved the world, that he gave his only begotten Son")
+        assert b.verse_text(1, v).starts_with("For God so loved the world that He gave His one and only Son")
+        let v2 = b.index_of(Ref { book: 0, chapter: 1, verse: 2 }) ?? 0
+        assert b.verse_text(0, v2).contains("darkness was upon")
+        assert b.index_of(Ref { book: 42, chapter: 3, verse: 99 }) is .None
+        assert b.verses_in(18, 119) == 176
+    }
+}
+
+test "verses are recognised in any wording, and with mishearings" {
+    provide { std.sys.Host } {
+        let b = load()?
+        assert heard(b, "for God so loved the world that he gave") == "John 3:16"
+        // Neither KJV nor BSB word for word, with extra words around it.
+        assert heard(b, "and it says here the Lord is my shepherd I shall not want he makes me lie down") == "Psalm 23:1"
+        assert heard(b, "all things work together for good to those who love God, to those who are the called") == "Romans 8:28"
+        // "weight" for "wait", "eagles" kept.
+        assert heard(b, "but those who weight on the Lord shall renew their strength they shall mount up with wings like eagles") == "Isaiah 40:31"
+        assert heard(b, "I can do all things through Christ who strengthens me") == "Philippians 4:13"
+        assert heard(b, "in the beginning was the word") == "John 1:1"
+        // Said in many letters, so it waits for more words.
+        assert heard(b, "the grace of our Lord Jesus Christ be with you all") == "-"
+        assert heard(b, "trust in the Lord with all your heart and lean not on your own understanding") == "Proverbs 3:5"
+    }
+}
+
+test "ordinary talk is not mistaken for Scripture" {
+    provide { std.sys.Host } {
+        let b = load()?
+        for s in [
+            "good morning everyone and welcome it is so good to see you all here today",
+            "after the service there will be coffee and cake in the hall please stay and say hello",
+            "I was talking to my neighbour the other day and he said to me that he did not know what to do",
+            "and I want to say to you that God is good and the Lord is with us in all of these things",
+            "the children will go out to Sunday school now and we will sing the next song together",
+        ] {
+            assert heard(b, s) == "-"
+        }
+    }
+}

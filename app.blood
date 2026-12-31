@@ -1,0 +1,380 @@
+/// The app's state and what each press or event does to it. No drawing here (see `view.blood`)
+/// and no system calls: anything outside goes out as an `Order` for `main` to carry out.
+namespace captions.app
+
+@derive(Copy, Eq, Show)
+pub enum Status { Loading, Ready, Listening, Broken }
+
+@derive(Copy, Eq, Show)
+pub enum Sheet { None, Sound, Languages, Display, Transcript, Share }
+
+/// The "Who is speaking?" sheet.
+pub struct Naming {
+    pub open: bool = false
+    pub speaker: u64 = 0
+    pub paragraph: u64 = 0
+    pub text: str = ""
+    pub only_here: bool = false
+}
+
+/// Work for the parts of the program that touch the outside world.
+pub enum Order {
+    Listen { source: i32, device: i32 }
+    StopListening
+    Forget
+    RefreshDevices
+    SaveSettings
+    SaveTranscript
+    CopyTranscript
+    /// Listen for another language.
+    Speak { language: captions.language.Language }
+    LoadBibles
+    Interpreted { on: bool }
+    Share { on: bool }
+    CopyLink { church: bool }
+    NewLink
+    SaveRelay
+}
+
+pub enum Msg {
+    StartStop
+    Open { sheet: Sheet }
+    Close
+    Layout { to: captions.settings.Layout }
+    Colours { to: captions.settings.Colours }
+    Verses { to: captions.settings.Verses }
+    Bigger
+    Smaller
+    Bold
+    MoreSentences
+    FewerSentences
+    Speakers
+    EnglishOnly
+    Translation { name: str }
+    Spoken { to: captions.language.Language }
+    Shown { to: captions.language.Language }
+    /// A sound source: a microphone by name ("" is the usual one), or the computer's own sound.
+    Microphone { name: str }
+    ComputerSound
+    Name { speaker: u64, paragraph: u64 }
+    NameTyped { text: str }
+    NameOnlyHere
+    NameSave
+    ShowVerse { index: u64 }
+    ShowLatest
+    StepVerse { back: bool }
+    FindTyped { text: str }
+    Find
+    Follow
+    FromBeginning
+    Save
+    Copy
+    ClearAsk
+    Clear
+    Share { on: bool }
+    SharePause
+    /// Copies the link, or the address on the church Wi-Fi.
+    /// On the church Wi-Fi only.
+    ShareHere
+    ShareCopy { church: bool }
+    ShareNewAsk
+    ShareNew
+    /// Opens or leaves the page for a set-up code.
+    RelayAsk
+    RelayTyped { text: str }
+    RelaySave
+    Bar
+    FullScreen
+}
+
+pub struct App {
+    pub session: captions.session.Session = captions.session.Session {}
+    pub settings: captions.settings.Settings = captions.settings.Settings {}
+    pub status: Status = Status.Loading
+    /// Why the app cannot listen, or why it stopped.
+    pub trouble: str = ""
+    /// Speech in this language cannot be written down: its file is not here.
+    pub missing: Option<captions.language.Language> = .None
+    /// A sentence is being translated.
+    translating: bool = false
+    live_at: u64 = 0
+    /// `trouble` is about silence, and goes when sound arrives.
+    silent: bool = false
+    pub devices: Vec<str> = []
+    pub level: f32 = 0.0
+    pub sheet: Sheet = Sheet.None
+    pub naming: Naming = Naming {}
+    pub clearing: bool = false
+    /// Captions on other people's phones.
+    pub share: captions.share.Share = captions.share.Share {}
+    /// The QR code on show, and the link in it.
+    pub code: ui.ImageId = ui.ImageId.none()
+    pub code_of: str = ""
+    /// Asking whether to make a new link.
+    pub renewing: bool = false
+    /// Asking for a set-up code, which hardly anybody has.
+    pub coding: bool = false
+    pub relay_typed: str = ""
+    pub relay_wrong: bool = false
+    /// A passage picked by hand; `.None` shows the latest one.
+    pub picked: Option<captions.session.Citation> = .None
+    pub find: str = ""
+    pub find_failed: bool = false
+    /// Keep the newest words in view. Off while the user looks back.
+    pub follow: bool = true
+    /// First paragraph on screen. Measuring hours of text on every word is slow, so only the
+    /// recent part is drawn unless the user asks for the rest. Saving always takes everything.
+    pub first: u64 = 0
+    pub bar: bool = true
+    pub toast: str = ""
+    pub toast_until: u64 = 0
+    pub orders: Vec<Order> = []
+    /// Start with sample text, and this sheet open.
+    pub want_example: bool = false
+    pub example: str = ""
+}
+
+/// The app speaks the language it shows.
+pub fn App.t(a: App, english: str, norwegian: str) -> str { a.settings.shown.say(english, norwegian) }
+
+/// The name of a language inside a sentence of the app.
+priv fn App.tongue(a: App, l: captions.language.Language) -> str {
+    if l is .Norwegian { a.t("Norwegian", "norsk") } else { a.t("English", "engelsk") }
+}
+
+/// Puts the languages in the settings to work.
+pub fn App.set_languages(mut a: App) {
+    a.session.transcript.speak(a.settings.spoken, 0)
+    a.session.transcript.show(a.settings.shown, true)
+}
+
+/// The next sentence to translate, one at a time. The one being spoken comes round now and then.
+pub fn App.to_translate(mut a: App, now: u64) -> Option<captions.transcript.Job> {
+    if a.translating || a.session.transcript.is_empty() { return .None }
+    let live = now - a.live_at >= 700
+    if live { a.live_at = now }
+    let j = a.session.transcript.to_translate(live)
+    a.translating = j is .Some(_)
+    j
+}
+
+pub fn App.translated(mut a: App, d: captions.translator.Done) {
+    a.translating = false
+    if d.problem is .None { a.session.transcript.translated_to(d.job, d.text); return }
+    // Say so once, and show what was said.
+    a.session.transcript.show(a.settings.shown, false)
+    let (from, to) = (a.tongue(a.settings.spoken), a.tongue(a.settings.shown))
+    a.trouble = if d.problem is .NoLanguage {
+        a.t("This Mac cannot translate $from to $to yet. Add both languages in System Settings, General, Language & Region, Translation Languages. Until then you see what is said.", "Denne maskinen kan ikke oversette fra $from til $to ennå. Legg til begge språkene i Systeminnstillinger, Generelt, Språk og område, Oversettelsesspråk. Fram til da ser du det som blir sagt.")
+    } else {
+        a.t("This computer cannot translate. You see what is said, in $from.", "Denne maskinen kan ikke oversette. Du ser det som blir sagt, på $from.")
+    }
+}
+
+/// Shows a short message for a few seconds from `now` (milliseconds).
+pub fn App.say(mut a: App, text: str, now: u64) {
+    a.toast = text.clone()
+    a.toast_until = now + 5000
+}
+
+/// The passage on the card, if any.
+pub fn App.card(a: App) -> Option<captions.session.Citation> {
+    if a.picked is .Some(c) { return .Some(c) }
+    if a.session.current() is .Some(x) { .Some(x.0) } else { .None }
+}
+
+/// Passes on whether other languages are left out.
+pub fn App.interpreted(mut a: App) {
+    a.session.set_english_only(a.settings.english_only)
+    a.orders.push(.Interpreted { on: a.settings.english_only })
+    a.trim()
+}
+
+/// Something was said in another language, and the interpreter has yet to come.
+pub fn App.waiting(a: App) -> bool { a.status is .Listening && a.session.skipping() }
+
+/// Which loaded Bible is on show.
+pub fn App.translation(a: App) -> u64 {
+    let b = a.session.on_show()
+    let name = if b.lang is .Norwegian { a.settings.bibel.clone() } else { a.settings.translation.clone() }
+    b.translations.find_index({ t => t.name == name }) ?? 0
+}
+
+pub fn App.source_name(a: App) -> str {
+    if a.settings.source == captions.engine.COMPUTER { a.t("Computer sound", "Lyd fra maskinen") }
+    else if a.settings.device.is_empty() { a.t("Microphone", "Mikrofon") } else { a.settings.device.clone() }
+}
+
+priv fn App.listen(mut a: App) {
+    let ix = a.devices.find_index({ d => d == a.settings.device })
+    let device: i32 = if ix is .Some(i) { i.to_i32() } else { -1 }
+    a.orders.push(.Listen { source: a.settings.source, device })
+}
+
+/// Moves the drawn part along, in big steps, and only while the user is at the newest words.
+priv fn App.trim(mut a: App) {
+    if a.follow { a.first = a.session.transcript.paragraphs.len().saturating_sub(60) / 20 * 20 }
+}
+
+/// Something the listener reported.
+pub fn App.heard(mut a: App, move e: captions.listener.Event) {
+    match move e {
+        .Ready { .. } => { if a.status is .Loading { a.status = .Ready } }
+        .Failed { message } => { a.status = .Broken; a.trouble = a.t("The speech engine did not start. Close Church Captions and open it again. If that does not help, show this to the person who installed it: $message", "Talegjenkjenningen startet ikke. Lukk Church Captions og åpne det igjen. Hjelper ikke det, vis dette til den som installerte det: $message") }
+        .Speaking { language, at } => {
+            a.session.transcript.speak(language, at)
+            if a.missing is .Some(l) && l == language { a.missing = .None; a.trouble = "" }
+        }
+        .NoSpeech { language } => {
+            // Go on in the language that does work.
+            a.missing = .Some(language)
+            a.settings.spoken = language.other()
+            let speech = if language is .Norwegian { a.t("Norwegian speech", "Norsk tale") } else { a.t("English speech", "Engelsk tale") }
+            a.trouble = a.t("$speech is not installed on this computer yet. Ask the person who installed Church Captions to add it.", "$speech er ikke installert på denne maskinen ennå. Be den som installerte Church Captions, om å legge den til.")
+            a.orders.push(.LoadBibles)
+        }
+        .Devices { names } => a.devices = move names
+        .Level { level } => {
+            a.level = level
+            if a.silent && level > 0.0 { a.silent = false; a.trouble = "" }
+        }
+        .Silent => {
+            a.silent = true
+            a.trouble = if a.settings.source == captions.engine.COMPUTER {
+                a.t("No sound yet. Play something on this computer, and allow Church Captions to record its sound if you are asked.", "Ingen lyd ennå. Spill av noe på maskinen, og la Church Captions ta opp lyden hvis du blir spurt.")
+            } else {
+                a.t("No sound is coming in. Check that the microphone is on, and that Church Captions may use it (Settings, Privacy, Microphone).", "Det kommer ingen lyd. Sjekk at mikrofonen er på, og at Church Captions får bruke den (Innstillinger, Personvern, Mikrofon).")
+            }
+        }
+        .Heard { from, words, keep_open, .. } => { let _ = a.session.hear(from, move words, keep_open) }
+        .Turns { from, turns } => a.session.set_turns(from, turns)
+        .Stopped { message } => {
+            if a.status is .Listening { a.status = .Ready }
+            a.trouble = move message
+            a.level = 0.0
+        }
+    }
+    a.trim()
+}
+
+/// One press, choice or shortcut.
+pub fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let keep = false
+    match move msg {
+        .StartStop => {
+            a.trouble = ""
+            match a.status {
+                .Ready => { a.listen(); a.status = .Listening; a.follow = true }
+                .Listening => a.orders.push(.StopListening)
+                _ => {}
+            }
+        }
+        .Open { sheet } => {
+            a.sheet = sheet
+            a.clearing = false
+            a.renewing = false
+            a.coding = false
+            if sheet is .Sound { a.orders.push(.RefreshDevices) }
+        }
+        .Close => { a.sheet = .None; a.naming.open = false }
+        .Layout { to } => { a.settings.layout = to; a.follow = true; a.trim(); keep = true }
+        .Colours { to } => { a.settings.colours = to; keep = true }
+        .Verses { to } => { a.settings.verses = to; keep = true }
+        .Bigger => { a.settings.size = std.num.min(a.settings.size + 1, 11); keep = true }
+        .Smaller => { a.settings.size = a.settings.size.saturating_sub(1); keep = true }
+        .Bold => { a.settings.bold = !a.settings.bold; keep = true }
+        .MoreSentences => { a.settings.sentences = std.num.min(a.settings.sentences + 1, 8); keep = true }
+        .FewerSentences => { a.settings.sentences = std.num.max(a.settings.sentences.saturating_sub(1), 1); keep = true }
+        .Speakers => { a.settings.speakers = !a.settings.speakers; keep = true }
+        .Translation { name } => {
+            if a.session.on_show().lang is .Norwegian { a.settings.bibel = move name } else { a.settings.translation = move name }
+            keep = true
+        }
+        .Spoken { to } => if to != a.settings.spoken {
+            a.settings.spoken = to
+            a.trouble = ""
+            a.session.transcript.show(a.settings.shown, true)
+            a.orders.push(.Speak { language: to })
+            a.orders.push(.LoadBibles)
+            keep = true
+        }
+        .Shown { to } => if to != a.settings.shown {
+            a.settings.shown = to
+            a.trouble = ""
+            a.session.transcript.show(to, true)
+            a.trim()
+            a.orders.push(.LoadBibles)
+            keep = true
+        }
+        .EnglishOnly => { a.settings.english_only = !a.settings.english_only; a.interpreted(); keep = true }
+        .Microphone { name } => a.choose(captions.engine.MICROPHONE, name)
+        .ComputerSound => a.choose(captions.engine.COMPUTER, "")
+        .Name { speaker, paragraph } => {
+            a.naming = Naming { open: true, speaker, paragraph, text: a.session.transcript.given_name(speaker) }
+            cmds.focus(captions.view.name_field())
+        }
+        .NameTyped { text } => a.naming.text = move text
+        .NameOnlyHere => a.naming.only_here = !a.naming.only_here
+        .NameSave => {
+            let n = std.mem.replace(mut a.naming, Naming {})
+            if n.only_here { a.session.transcript.reassign(n.paragraph, n.text) }
+            else { a.session.transcript.rename(n.speaker, n.text) }
+        }
+        .ShowVerse { index } => { if index < a.session.verses.len() { a.picked = .Some(a.session.verses[index]) } }
+        .ShowLatest => a.picked = .None
+        .StepVerse { back } => {
+            if a.card() is .Some(c) {
+                let at = if back { c.now.saturating_sub(1) } else { std.num.min(c.now + 1, a.session.bible.len() - 1) }
+                a.picked = .Some(captions.session.Citation { first: at, last: at, now: at, t0: -1, t1: -1, read: false })
+            }
+        }
+        .FindTyped { text } => { a.find = move text; a.find_failed = false }
+        .Find => {
+            if a.session.lookup(a.find) is .Some(c) { a.picked = .Some(c); a.find = "" } else { a.find_failed = !a.find.trim().is_empty() }
+        }
+        .Follow => { a.follow = true; a.trim() }
+        .FromBeginning => { a.first = 0; a.follow = false }
+        .Save => { a.orders.push(.SaveTranscript); a.sheet = .None }
+        .Copy => { a.orders.push(.CopyTranscript); a.sheet = .None }
+        .ClearAsk => a.clearing = true
+        .Clear => {
+            a.session.clear()
+            a.first = 0
+            a.picked = .None
+            a.clearing = false
+            a.sheet = .None
+            a.follow = true
+            a.share.forget()
+            a.orders.push(.Forget)
+        }
+        .Share { on } => { a.share.wide = on; a.orders.push(.Share { on }) }
+        .ShareHere => { a.share.wide = false; a.orders.push(.Share { on: true }) }
+        .SharePause => { if a.share.paused { a.share.go_on(a.session) } else { a.share.pause(a.session) } }
+        .ShareCopy { church } => a.orders.push(.CopyLink { church })
+        .ShareNewAsk => a.renewing = !a.renewing
+        .ShareNew => { a.renewing = false; a.orders.push(.NewLink) }
+        .RelayAsk => { a.coding = !a.coding; a.relay_typed = ""; a.relay_wrong = false }
+        .RelayTyped { text } => { a.relay_typed = move text; a.relay_wrong = false }
+        .RelaySave => {
+            if captions.share.relay_from(a.relay_typed) is .Some(r) {
+                a.share.relay = r.clone()
+                a.relay_typed = ""
+                a.coding = false
+                a.orders.push(.SaveRelay)
+            } else { a.relay_wrong = !a.relay_typed.trim().is_empty() }
+        }
+        .Bar => a.bar = !a.bar
+        .FullScreen => cmds.fullscreen()
+    }
+    if keep { a.orders.push(.SaveSettings) }
+}
+
+priv fn App.choose(mut a: App, source: i32, device: str) {
+    a.settings.source = source
+    a.settings.device = device.clone()
+    a.sheet = .None
+    a.trouble = ""
+    // Changing the source while listening moves straight over to it.
+    if a.status is .Listening { a.listen() }
+    a.orders.push(.SaveSettings)
+}

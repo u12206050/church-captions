@@ -1,0 +1,79 @@
+/// How closely the highlight follows a reader, on random passages read in a translation the index
+/// has not seen, with words missing, a verse repeated and a verse gone back to.
+namespace captions.session
+
+@derive(Copy)
+struct Followed {
+    verses: u64 = 0, found: u64 = 0, waited: u64 = 0, words: u64 = 0, right: u64 = 0
+    /// Verses that should be marked as read, those that were, and marks on verses not read yet.
+    due: u64 = 0, lit: u64 = 0, wrong: u64 = 0
+}
+
+fn follow_passages(passages: u64, noise: u64, begin: u64) -> Followed needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let b = captions.bible.Bible {}
+    for t in ["KJV", "BSB"] { let _ = b.add(t, std.sys.Fs.read_text("assets/bibles/$t.txt")?) }
+    b.finish()
+    let read = captions.bible.Bible {}
+    let _ = read.add("WEB", std.sys.Fs.read_text("assets/bibles/WEB.txt")?)
+    let s = Session.new(move b)
+    let r = Followed {}
+    let seed = begin
+    let done: u64 = 0
+    while done < passages {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let v = (seed / 7) % (read.len() - 8)
+        let place = read.ref_at(v)
+        if read.ref_at(v + 3).chapter != place.chapter { continue }
+        let .Some(first) = s.bible.index_of(place) else { continue }
+        done += 1
+        s.clear()
+        let t: i64 = 0
+        let say = "${place.label()}."
+        for w in say.split(" ") { let _ = s.hear(t, [captions.transcript.Word { text: w.clone(), t0: t, t1: t + 300 }], t); t += 350 }
+        // On, the same again, on, back one, on, on.
+        let far: u64 = 0
+        for step in [0u64, 1, 1, 2, 1, 2, 3] {
+            let words = read.verse_text(0, v + step).split(" ")
+            r.verses += 1
+            let got = false
+            for k in 0..words.len() {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                if noise > 0 && (seed / 65536) % noise == 0 { continue }
+                let _ = s.hear(t, [captions.transcript.Word { text: words[k].clone(), t0: t, t1: t + 300 }], t)
+                t += 350
+                let right = !s.verses.is_empty() && s.verses[s.verses.len() - 1].now == first + step
+                if right && !got { got = true; r.found += 1; r.waited += k + 1 }
+                if k >= 6 { r.words += 1; if right { r.right += 1 } }
+                if k + 1 == words.len() && !s.verses.is_empty() {
+                    // Everything from the first verse to the furthest one read so far, and no more.
+                    if step > far { far = step }
+                    let c = s.verses[s.verses.len() - 1]
+                    let read = s.read_in(c)
+                    for i in 0..=5u64 {
+                        let lit = first + i >= c.first && first + i <= c.last && read[first + i - c.first]
+                        if i <= far { r.due += 1; if lit { r.lit += 1 } } else if lit { r.wrong += 1 }
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+test "the highlight finds the verse being read and stays on it, every word heard" {
+    provide { std.sys.Host } {
+        let r = follow_passages(24, 0, 11)?
+        dbg("every word heard: ${r.found} of ${r.verses} verses found, after ${r.waited / std.num.max(r.found, 1)} words; right for ${r.right} of ${r.words} later words; ${r.lit} of ${r.due} read verses marked, ${r.wrong} marked wrongly")
+        assert r.found * 100 >= r.verses * 90 && r.right * 100 >= r.words * 85
+        assert r.lit * 100 >= r.due * 95 && r.wrong * 100 <= r.due * 3
+    }
+}
+
+test "the highlight finds the verse being read and stays on it, one word in eight lost" {
+    provide { std.sys.Host } {
+        let r = follow_passages(24, 8, 5)?
+        dbg("one word in eight lost: ${r.found} of ${r.verses} verses found, after ${r.waited / std.num.max(r.found, 1)} words; right for ${r.right} of ${r.words} later words; ${r.lit} of ${r.due} read verses marked, ${r.wrong} marked wrongly")
+        assert r.found * 100 >= r.verses * 90 && r.right * 100 >= r.words * 85
+        assert r.lit * 100 >= r.due * 95 && r.wrong * 100 <= r.due * 3
+    }
+}

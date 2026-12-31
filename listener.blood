@@ -1,0 +1,559 @@
+/// The listening worker. It owns the sound card and the speech engine and turns sound into
+/// events: revised words, speaker turns, the sound level.
+///
+/// The speech model has no streaming mode, so live text comes from decoding the current stretch
+/// of speech again and again as it grows. When the speaker pauses, that stretch is decoded once
+/// more together with the one before it, which gives the model context on both sides of the join.
+namespace captions.listener
+
+pub enum Event {
+    /// The models are loaded; `backend` says what runs them.
+    Ready { backend: str }
+    /// What is said from `at` on is written down in this language.
+    Speaking { language: captions.language.Language, at: i64 }
+    /// The speech file for this language is not here. The language before goes on.
+    NoSpeech { language: captions.language.Language }
+    /// Nothing can work until this is put right.
+    Failed { message: str }
+    Devices { names: Vec<str> }
+    /// Loudness, 0 to 1.
+    Level { level: f32 }
+    /// Words that replace everything from `from`. Those before `keep_open` are final.
+    Heard { from: i64, words: Vec<captions.transcript.Word>, keep_open: i64, done: bool }
+    Turns { from: i64, turns: Vec<captions.transcript.Turn> }
+    /// Listening for a few seconds and not one sound has come in. Macs do this, without an
+    /// error, when the app is not allowed to listen.
+    Silent
+    /// Listening ended: `message` is "" when it was asked to, or a file finished.
+    Stopped { message: str }
+}
+
+pub enum Command {
+    Start { source: i32, device: i32, path: str }
+    Stop
+    /// Forget everything heard and start the clock again.
+    Reset
+    Devices
+    /// Nobody is looking: leave out the live text and write each stretch down once it has ended.
+    /// The words are the same in the end, for a fraction of the work.
+    Quiet { on: bool }
+    /// Another language is going to be spoken.
+    Speak { language: captions.language.Language }
+    /// Someone interprets: expect a new language at any change of voice or pause.
+    Interpreted { on: bool }
+    Quit
+}
+
+pub struct Setup {
+    pub engine_dirs: Vec<str>
+    /// Where the models can be: the first folder that has one is used.
+    pub models: Vec<str>
+    pub force_cpu: bool = false
+    pub spoken: captions.language.Language = captions.language.Language.English
+}
+
+/// The file that turns speech in a language into words, and what the engine calls the language.
+pub fn speech_model(l: captions.language.Language) -> (str, str) {
+    match l {
+        .English => ("cohere-transcribe-2.0-nano-Q8_0.gguf", "en")
+        .Norwegian => ("pianissimo-no-Q4_K_M.gguf", "nb")
+    }
+}
+pub const VOICE_MODEL: str = "silero-vad-v6.2-F32.gguf"
+pub const SPEAKER_MODEL: str = "Nemotron-3-Diarization-Q8_0.gguf"
+
+const RATE: i64 = 16000
+const FRAME: i64 = 512
+
+/// What the segmenter decided about a frame.
+@derive(Copy, Eq, Show)
+pub enum Cut { None, Opened, Closed { end: i64 } }
+
+/// Decides where one stretch of speech begins and ends, from the chance of a voice in each
+/// 32 ms frame. Positions are samples since the clock started.
+@derive(Copy)
+pub struct Segmenter {
+    pub open: bool = false
+    pub start: i64 = 0
+    /// End of the last frame with a voice in it.
+    pub voiced: i64 = 0
+    run: i64 = 0
+    /// The quietest frame of the last few seconds, where a long stretch can be cut.
+    quiet_at: i64 = 0
+    quiet_p: f32 = 1.0
+}
+
+/// Longest stretch decoded at once. The model takes 35 s; two joined stretches must fit.
+const LONGEST: i64 = 20 * RATE
+const LEAD_IN: i64 = RATE * 3 / 10
+/// Less sound than this is too little to tell its language by.
+const PIECE: i64 = RATE * 6 / 5
+
+pub fn Segmenter.step(mut s: Segmenter, end: i64, p: f32) -> Cut {
+    let speech = p >= if s.open { 0.35 } else { 0.5 }
+    if speech { s.run += 1; s.voiced = end } else { s.run = 0 }
+    if !s.open {
+        if s.run < 2 { return .None }
+        s.open = true
+        s.start = std.num.max(end - 2 * FRAME - LEAD_IN, 0)
+        s.quiet_p = 1.0
+        s.quiet_at = end
+        return .Opened
+    }
+    let length = end - s.start
+    let silence = end - s.voiced
+    // The longer it runs, the shorter the breath that ends it.
+    let patience = if length > 12 * RATE { RATE * 3 / 10 } else { RATE * 6 / 10 }
+    if silence >= patience {
+        s.open = false
+        s.run = 0
+        return .Closed { end: s.voiced + RATE / 5 }
+    }
+    if length > LONGEST - 4 * RATE && p <= s.quiet_p { s.quiet_p = p; s.quiet_at = end - FRAME / 2 }
+    if length >= LONGEST {
+        // No breath at all: cut at the quietest moment and carry on from there.
+        let at = s.quiet_at
+        s.start = at
+        s.quiet_p = 1.0
+        s.quiet_at = end
+        return .Closed { end: at }
+    }
+    .None
+}
+
+/// Ends the open stretch at `at` and starts the next one there.
+fn Segmenter.cut(mut s: Segmenter, at: i64) {
+    s.start = at
+    s.quiet_p = 1.0
+    s.quiet_at = std.num.max(s.voiced, at)
+}
+
+struct State {
+    /// Sound still needed, starting at sample `base`.
+    pcm: Vec<f32> = []
+    base: i64 = 0
+    /// Sample up to which voices have been looked for.
+    looked: i64 = 0
+    seg: Segmenter = Segmenter {}
+    /// The stretch before the current one.
+    prev_start: i64 = 0
+    prev_end: i64 = -1
+    /// When the last live decode started, and how long it took.
+    last_live: u64 = 0
+    cost: u64 = 0
+    last_level: u64 = 0
+    speakers: bool = false
+    turns_sent: u64 = 0
+    /// The end of the last turn known, in milliseconds.
+    turns_until: i64 = 0
+    listening: bool = false
+    quiet: bool = false
+    interpreted: bool = false
+    spoken: captions.language.Language = captions.language.Language.English
+    /// The middles of the short pauses in the open stretch, and frames in a row without a voice.
+    pauses: Vec<i64> = []
+    still: i64 = 0
+    /// Where the English in the open stretch ended when it was last heard; 0 when there was none.
+    english_to: i64 = 0
+    /// Who spoke in the last minute.
+    turns: Vec<captions.transcript.Turn> = []
+    /// Samples taken since listening began without a single sound; -1 once there was one.
+    silent: i64 = 0
+}
+
+fn State.now(s: State) -> i64 { s.base + s.pcm.len().to_i64() }
+fn ms(sample: i64) -> i64 { sample * 1000 / RATE }
+
+fn load(setup: Setup) -> str needs { captions.engine.Native } {
+    let loaded = false
+    for d in setup.engine_dirs {
+        if !loaded && captions.engine.Native.load(d) == 0 { loaded = true }
+    }
+    if !loaded { return captions.engine.last_error() }
+    open(setup, captions.engine.VOICE, VOICE_MODEL)
+}
+
+/// Reads one model. Returns what went wrong, or "".
+fn open(setup: Setup, role: i32, file: str) -> str needs { captions.engine.Native } {
+    for d in setup.models {
+        if captions.engine.Native.open(role, "$d/$file", if setup.force_cpu { 1 } else { 0 }) == 0 { return "" }
+    }
+    captions.engine.last_error()
+}
+
+/// Gets ready for speech in `language`. False when its file is not there or damaged; then the
+/// language before, if any, still works.
+fn speak(setup: Setup, language: captions.language.Language) -> bool needs { captions.engine.Native } {
+    let (file, code) = speech_model(language)
+    if !open(setup, captions.engine.SPEECH, file).is_empty() { return false }
+    captions.engine.Native.speech_language(code)
+    // The first decode compiles the graphics kernels. Do it before anybody speaks.
+    let warm: Vec<f32> = Vec.filled(RATE.to_u64() * 2, 0.0)
+    let _ = captions.engine.transcribe(warm, 0)
+    true
+}
+
+/// Runs until `Quit`. Meant for a thread of its own.
+pub fn run(setup: Setup, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) needs { captions.engine.Native } {
+    let _ = events.try_send(.Devices { names: captions.engine.device_names() })
+    let trouble = load(setup)
+    let spoken = setup.spoken
+    if trouble.is_empty() && !speak(setup, spoken) {
+        trouble = captions.engine.last_error()
+        // The other language is better than none.
+        for l in [captions.language.Language.English, .Norwegian] {
+            if trouble.is_empty() || l == setup.spoken || !speak(setup, l) { continue }
+            let _ = events.try_send(.NoSpeech { language: spoken })
+            spoken = l
+            trouble = ""
+        }
+    }
+    // After the speech model, which tells what kind of chip there is to share.
+    if trouble.is_empty() { trouble = open(setup, captions.engine.SPEAKERS, SPEAKER_MODEL) }
+    if !trouble.is_empty() { let _ = events.try_send(.Failed { message: move trouble }) }
+    else {
+        let _ = events.try_send(.Speaking { language: spoken, at: 0 })
+        let _ = events.try_send(.Ready { backend: captions.engine.backend() })
+    }
+    let s = State { spoken }
+    let block: Vec<f32> = Vec.filled(1600, 0.0)
+    loop {
+        match commands.try_recv() {
+            .Ok(c) => {
+                match move c {
+                    .Quit => break
+                    .Devices => { let _ = events.try_send(.Devices { names: captions.engine.device_names() }) }
+                    .Quiet { on } => s.quiet = on
+                    .Speak { language } => if language != s.spoken {
+                        // What has been said so far is in the language before.
+                        if s.seg.open {
+                            let (from, to) = (s.seg.start, s.now())
+                            settle(mut s, from, to, events)
+                            s.seg.cut(to)
+                        }
+                        if speak(setup, language) {
+                            s.spoken = language
+                            s.prev_end = -1
+                            s.cost = 0
+                            let _ = events.try_send(.Speaking { language, at: ms(s.now()) })
+                        } else { let _ = events.try_send(.NoSpeech { language }) }
+                    }
+                    .Interpreted { on } => s.interpreted = on
+                    .Stop => if s.listening { finish(mut s, events, "") }
+                    .Reset => {
+                        s = State { listening: s.listening, quiet: s.quiet, interpreted: s.interpreted, spoken: s.spoken }
+                        captions.engine.Native.voice_reset()
+                        s.speakers = captions.engine.Native.speakers_begin() == 0
+                    }
+                    .Start { source, device, path } => {
+                        if s.listening { finish(mut s, events, "") }
+                        if captions.engine.Native.audio_start(source, device, path) == 0 {
+                            s.listening = true
+                            s.silent = if source == captions.engine.FILE { -1 } else { 0 }
+                            if s.now() == 0 { s.speakers = captions.engine.Native.speakers_begin() == 0 }
+                            else {
+                                // Time has passed since the last words. A few silent seconds say so to
+                                // the transcript and the speaker model alike.
+                                let gap: Vec<f32> = Vec.filled(RATE.to_u64() * 6, 0.0)
+                                let silent = s.silent
+                                s.silent = -1
+                                take(mut s, gap, events)
+                                s.silent = silent
+                            }
+                        } else {
+                            let _ = events.try_send(.Stopped { message: captions.engine.audio_error() })
+                        }
+                    }
+                }
+                continue
+            }
+            .Err(_) => {}
+        }
+        if !s.listening { captions.engine.Native.sleep_ms(15); continue }
+        let n = captions.engine.Native.audio_read(mut block)
+        if n > 0 { take(mut s, block[0..n], events) }
+        else if captions.engine.Native.audio_finished() == 1 { finish(mut s, events, ""); continue }
+        else {
+            let problem = captions.engine.audio_error()
+            if !problem.is_empty() { finish(mut s, events, problem); continue }
+        }
+        // A full block means there is more waiting: catch up before decoding live text.
+        if n < block.len() {
+            live(mut s, events)
+            captions.engine.Native.sleep_ms(8)
+        }
+    }
+    captions.engine.Native.audio_stop()
+    captions.engine.Native.close()
+}
+
+fn finish(mut s: State, events: std.sync.Channel<Event>, message: str) needs { captions.engine.Native } {
+    captions.engine.Native.audio_stop()
+    if s.seg.open {
+        s.seg.open = false
+        settle(mut s, s.seg.start, s.now(), events)
+    }
+    s.listening = false
+    let _ = events.try_send(.Level { level: 0.0 })
+    let _ = events.try_send(.Stopped { message: message.clone() })
+    // Bring out who said the last words, where that comes late.
+    let late = captions.engine.Native.speakers_delay().to_i64()
+    if s.speakers && late > 2000 {
+        let rest: Vec<f32> = Vec.filled(((late + 1000) * RATE / 1000).to_u64(), 0.0)
+        take(mut s, rest, events)
+    }
+}
+
+/// Takes in new sound: level, speakers, voice detection, and any stretch that just ended.
+fn take(mut s: State, sound: [f32], events: std.sync.Channel<Event>) needs { captions.engine.Native } {
+    for x in sound { s.pcm.push(x) }
+    let now = captions.engine.Native.now_ms()
+    if now - s.last_level >= 80 {
+        s.last_level = now
+        let peak: f32 = 0.0
+        for x in sound { peak = std.num.max(peak, if x < 0.0 { -x } else { x }) }
+        let _ = events.try_send(.Level { level: peak })
+        if peak > 0.0 { s.silent = -1 }
+    }
+    if s.silent >= 0 {
+        s.silent += sound.len().to_i64()
+        if s.silent > 4 * RATE { s.silent = -1; let _ = events.try_send(.Silent) }
+    }
+    if s.speakers { follow(mut s, sound, events) }
+
+    let probs: [f32; 256] = [0.0; 256]
+    while s.now() - s.looked >= FRAME {
+        let whole = std.num.min((s.now() - s.looked) / FRAME, 200) * FRAME
+        let at = (s.looked - s.base).to_u64()
+        let k = captions.engine.Native.voice(s.pcm[at..at + whole.to_u64()], mut probs)
+        if k <= 0 { s.looked += whole; continue }
+        for i in 0..k.to_u64() {
+            s.looked += FRAME
+            let began = s.seg.start
+            if probs[i] < 0.35 { s.still += 1 }
+            else {
+                if s.seg.open && s.still >= 4 { s.pauses.push(s.looked - FRAME - s.still * FRAME / 2) }
+                s.still = 0
+            }
+            match s.seg.step(s.looked, probs[i]) {
+                .Closed { end } => settle(mut s, began, end, events)
+                _ => {}
+            }
+        }
+    }
+    // Keep the previous stretch for context, or just the lead-in when nobody is speaking.
+    let need = if s.seg.open { s.seg.start } else { s.looked - LEAD_IN - 4 * FRAME }
+    if s.prev_end >= 0 && need - s.prev_end < 3 * RATE { need = std.num.min(need, s.prev_start) }
+    // Dropping in larger pieces keeps this cheap.
+    if need - s.base > 4 * RATE {
+        s.pcm.drop_front((need - s.base).to_u64())
+        s.base = need
+    }
+}
+
+/// The new turns, those that could still be growing and any that overlap them, in the order they
+/// began; and the moment from which they replace what was known. The engine lists its turns by
+/// person, so the newest can be anywhere among them.
+fn latest(all: Vec<captions.transcript.Turn>, until: i64) -> (i64, Vec<captions.transcript.Turn>) {
+    let from = std.i64.MAX
+    for t in all { if t.t1 >= until - 5000 { from = std.num.min(from, t.t0) } }
+    let turns: Vec<captions.transcript.Turn> = []
+    for t in all { if t.t1 > from { turns.push(t) } }
+    turns.sort_by({ (a: captions.transcript.Turn, b: captions.transcript.Turn) -> Ordering => a.t0.cmp(b.t0) })
+    (from, move turns)
+}
+
+fn follow(mut s: State, sound: [f32], events: std.sync.Channel<Event>) needs { captions.engine.Native } {
+    let n = captions.engine.Native.speakers_feed(sound)
+    if n <= 0 { return }
+    let all: Vec<captions.transcript.Turn> = Vec.with_capacity(n.to_u64())
+    for i in 0..n {
+        let (t0, t1): (i64, i64) = (0, 0)
+        let who = captions.engine.Native.speaker_turn(i, mut t0, mut t1)
+        if who > 0 { all.push(captions.transcript.Turn { speaker: who.to_u64(), t0, t1 }) }
+    }
+    let (from, turns) = latest(all, s.turns_until)
+    for t in turns { s.turns_until = std.num.max(s.turns_until, t.t1) }
+    let stamp: u64 = n.to_u64() * 100000000
+    for t in turns { stamp += (t.t1 + t.t0).to_u64() }
+    if stamp == s.turns_sent || turns.is_empty() { return }
+    s.turns_sent = stamp
+    s.turns.retain({ x => x.t1 <= from && x.t1 > from - 60000 })
+    for t in turns { s.turns.push(t) }
+    if s.interpreted { part(mut s, from, events) }
+    let _ = events.try_send(.Turns { from, turns: move turns })
+}
+
+/// The voice heard most between two moments, 0 when nobody is known to have spoken.
+fn State.voice(s: State, from: i64, to: i64) -> u64 {
+    let time: [i64; 16] = [0; 16]
+    let best: u64 = 0
+    for x in s.turns {
+        let who = std.num.min(x.speaker, 15)
+        time[who] += std.num.max(std.num.min(x.t1, to) - std.num.max(x.t0, from), 0)
+        if time[who] > time[best] { best = who }
+    }
+    best
+}
+
+/// Starts a new stretch where another voice took over since `from`. The speech model writes a
+/// stretch down in one language, so with an interpreter close behind the speaker one of the two
+/// would be lost.
+fn part(mut s: State, from: i64, events: std.sync.Channel<Event>) needs { captions.engine.Native } {
+    let new = s.turns.filter({ t => t.t1 > from && t.t1 - t.t0 >= 800 })
+    for t in new {
+        let start = ms(s.seg.start)
+        if !s.seg.open || t.t0 < start + 700 { continue }
+        let before = s.voice(start, t.t0)
+        if before == 0 || before == std.num.min(t.speaker, 15) { continue }
+        s.split(t.t0 * RATE / 1000, events)
+    }
+}
+
+/// Ends the open stretch at `at` and goes on with a new one.
+fn State.split(mut s: State, at: i64, events: std.sync.Channel<Event>) needs { captions.engine.Native } {
+    settle(mut s, s.seg.start, at, events)
+    s.seg.cut(at)
+    // The one before was in another language, or by somebody else.
+    s.prev_end = -1
+    s.last_live = 0
+}
+
+/// Where to start decoding a stretch: at the one before it, if that is recent and short enough.
+fn State.context(s: State, start: i64, end: i64) -> i64 {
+    if s.prev_end < 0 || start - s.prev_end >= 3 * RATE || end - s.prev_start >= 30 * RATE || s.prev_start < s.base { return start }
+    // Two languages in one go would come out as one.
+    if s.interpreted {
+        let who = s.voice(ms(start), ms(end))
+        if who == 0 || who != s.voice(ms(s.prev_start), ms(s.prev_end)) { return start }
+    }
+    s.prev_start
+}
+
+fn State.decode(s: State, from: i64, to: i64) -> Option<Vec<captions.transcript.Word>> needs { captions.engine.Native } {
+    captions.engine.transcribe(s.pcm[(from - s.base).to_u64()..(to - s.base).to_u64()], ms(from))
+}
+
+/// The words of a stretch that came out in another language, with any of the chosen one between its pauses
+/// heard on its own. Nothing when there is none.
+fn State.pieces(s: State, start: i64, end: i64) -> Vec<captions.transcript.Word> needs { captions.engine.Native } {
+    // Pieces, each with whether it is in the chosen language. Neighbours alike become one.
+    let runs: Vec<(i64, i64, bool)> = []
+    let from = start
+    let cuts = s.pauses.filter({ p => p > start && p < end })
+    cuts.push(end)
+    for at in cuts {
+        if at - from < PIECE || (at < end && end - at < PIECE) { continue }
+        let english = captions.language.is_in(s.spoken, s.decode(from, at) ?? [])
+        let n = runs.len()
+        if n > 0 && runs[n - 1].2 == english { runs[n - 1].1 = at } else { runs.push((from, at, english)) }
+        from = at
+    }
+    let out: Vec<captions.transcript.Word> = []
+    if runs.len() < 2 { return out }
+    for x in runs { for w in s.decode(x.0, x.1) ?? [] { out.push(w.clone()) } }
+    out
+}
+
+/// Live text for the stretch being spoken.
+fn live(mut s: State, events: std.sync.Channel<Event>) needs { captions.engine.Native } {
+    let now = captions.engine.Native.now_ms()
+    // Leave a slow computer at least half its time for everything else, and keep a phone cool.
+    let wait = if captions.engine.Native.on_cpu() == 1 { std.num.max(500, s.cost * 3) } else { std.num.max(350, s.cost * 2) }
+    if s.quiet || !s.seg.open || now - s.last_live < wait { return }
+    let end = s.now()
+    if end - s.seg.start < RATE / 2 { return }
+    s.last_live = now
+    // The first words after a pause are easily misheard on their own. Where the computer is quick
+    // enough, let the model hear the stretch before as well, and keep only the new words.
+    let from_sample = if s.cost < 200 { s.context(s.seg.start, end) } else { s.seg.start }
+    let got = s.decode(from_sample, end)
+    s.cost = captions.engine.Native.now_ms() - now
+    let .Some(words) = move got else { return }
+    words.retain({ w => (w.t0 + w.t1) / 2 >= ms(s.seg.start) })
+    if s.interpreted && !captions.language.is_in(s.spoken, words) {
+        // Has the interpreter begun, after the last pause?
+        let at: i64 = -1
+        for p in s.pauses { if p - s.seg.start >= PIECE && end - p >= PIECE { at = p } }
+        if at >= 0 && captions.language.is_in(s.spoken, s.decode(at, end) ?? []) { s.split(at, events); return }
+        // Or was it the language spoken until the speaker went on? That much is kept.
+        if s.english_to - s.seg.start >= PIECE {
+            at = s.english_to
+            for p in s.pauses { if p >= s.english_to - RATE * 3 / 10 { at = p; break } }
+            s.split(at, events)
+            return
+        }
+        s.cost = captions.engine.Native.now_ms() - now
+    } else if s.interpreted { s.english_to = words[words.len() - 1].t1 * RATE / 1000 }
+    // A word cut off by the edge of the sound is usually wrong; it will be back in a moment.
+    if words.len() > 1 && s.seg.voiced == s.looked && words[words.len() - 1].t1 >= ms(end) - 120 { words.truncate(words.len() - 1) }
+    let from = ms(s.seg.start)
+    let _ = events.try_send(.Heard { from, words: move words, keep_open: if s.prev_end >= 0 { ms(s.prev_start) } else { from }, done: false })
+}
+
+/// Final text for a stretch that has ended, decoded together with the one before it.
+fn settle(mut s: State, start: i64, end: i64, events: std.sync.Channel<Event>) needs { captions.engine.Native } {
+    let last = std.num.min(end, s.now())
+    let from = s.context(start, last)
+    let got = s.decode(from, last)
+    s.prev_start = start
+    s.prev_end = last
+    let .Some(words) = move got else { return }
+    if s.interpreted {
+        let own = if from == start { words.clone() } else { words.filter({ w => (w.t0 + w.t1) / 2 >= ms(start) }) }
+        if !captions.language.is_in(s.spoken, own) {
+            let apart = s.pieces(start, last)
+            if !apart.is_empty() { from = start; words = move apart }
+        }
+    }
+    s.pauses.retain({ p => p > last })
+    s.english_to = 0
+    let _ = events.try_send(.Heard { from: ms(from), words: move words, keep_open: ms(start), done: true })
+}
+
+fn feed(mut s: Segmenter, from: i64, frames: i64, p: f32) -> (i64, Cut) {
+    for i in 1..=frames {
+        let c = s.step(from + i * FRAME, p)
+        if !(c is .None) { return (from + i * FRAME, c) }
+    }
+    (from + frames * FRAME, .None)
+}
+
+test "speech opens after two frames and closes after a pause" {
+    let s = Segmenter {}
+    let (at, c) = feed(mut s, 32000, 50, 0.9)
+    assert c == .Opened && at == 32000 + 1024 && s.start == 32000 - 4800
+    let (b, d) = feed(mut s, at, 60, 0.9)
+    assert d == .None
+    // A short breath does not end it.
+    let (e, f) = feed(mut s, b, 10, 0.1)
+    assert f == .None
+    let (g, h) = feed(mut s, e, 20, 0.9)
+    assert h == .None
+    let (_, k) = feed(mut s, g, 40, 0.1)
+    assert k == .Closed { end: g + 3200 }
+    assert !s.open
+}
+
+test "speech without a breath is cut at its quietest moment" {
+    let s = Segmenter {}
+    let (at, _) = feed(mut s, 0, 5, 0.9)
+    let (b, _) = feed(mut s, at, 540, 0.9)
+    assert s.step(b + FRAME, 0.4) == .None
+    let (_, c) = feed(mut s, b + FRAME, 200, 0.9)
+    assert c == .Closed { end: b + FRAME / 2 }
+    assert s.open && s.start == b + FRAME / 2
+}
+
+test "a person's new turns are found among everybody else's" {
+    // As the engine gives them: all of the first person's, then all of the second's.
+    let all: Vec<captions.transcript.Turn> = []
+    for who in 1..=2u64 { for i in 0..30i64 { all.push(captions.transcript.Turn { speaker: who, t0: i * 10000 + who.to_i64() * 4000, t1: i * 10000 + who.to_i64() * 4000 + 3900 }) } }
+    let (from, turns) = latest(all, 297000)
+    assert from == 294000 && turns.len() == 2
+    assert turns[0].speaker == 1 && turns[0].t1 == 297900
+    assert turns[1].speaker == 2 && turns[1].t0 == 298000
+    // Everything, when nothing is known yet.
+    let (_, first) = latest(all, 0)
+    assert first.len() == 60 && first[1].speaker == 2 && first[2].speaker == 1
+}

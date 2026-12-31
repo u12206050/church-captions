@@ -1,0 +1,118 @@
+/// The native side: the speech engine and the sound card, as plain calls (see `native/`).
+namespace captions.engine
+
+pub shareable extern service Native {
+    fn load(dir: [u8]) -> i32 = "cc_engine_load"
+    fn open(role: i32, path: [u8], force_cpu: i32) -> i32 = "cc_engine_open"
+    /// The language the speech model writes, set before it is opened.
+    fn speech_language(code: [u8]) = "cc_asr_language"
+    fn translate(from: [u8], to: [u8], text: [u8], mut out: [u8]) -> i32 = "cc_translate"
+    fn close() = "cc_engine_close"
+    fn error(mut out: [u8]) -> u64 = "cc_engine_error"
+    fn backend(mut out: [u8]) -> u64 = "cc_engine_backend"
+    fn transcribe(pcm: [f32], clean: i32) -> i32 = "cc_asr_run"
+    fn word(i: i32, mut out: [u8], mut t0: i32, mut t1: i32) -> i64 = "cc_asr_word"
+    fn voice(pcm: [f32], mut probs: [f32]) -> i32 = "cc_vad_feed"
+    fn voice_reset() = "cc_vad_reset"
+    fn on_cpu() -> i32 = "cc_engine_on_cpu"
+    fn speakers_begin() -> i32 = "cc_diar_begin"
+    /// How many milliseconds late the turns come.
+    fn speakers_delay() -> i32 = "cc_diar_delay_ms"
+    fn speakers_feed(pcm: [f32]) -> i32 = "cc_diar_feed"
+    fn speaker_turn(i: i32, mut t0: i64, mut t1: i64) -> i32 = "cc_diar_turn"
+    fn devices() -> i32 = "cc_audio_refresh"
+    fn device_name(i: i32, mut out: [u8]) -> u64 = "cc_audio_device_name"
+    fn audio_start(source: i32, device: i32, path: [u8]) -> i32 = "cc_audio_start"
+    fn audio_stop() = "cc_audio_stop"
+    fn audio_read(mut out: [f32]) -> u64 = "cc_audio_read"
+    fn audio_finished() -> i32 = "cc_audio_finished"
+    fn audio_error(mut out: [u8]) -> u64 = "cc_audio_error"
+    fn sleep_ms(ms: u32) = "cc_sleep_ms"
+    fn now_ms() -> u64 = "cc_now_ms"
+    fn exe_dir(mut out: [u8]) -> u64 = "cc_exe_dir"
+    fn data_dir(mut out: [u8]) -> u64 = "cc_data_dir"
+    fn documents_dir(mut out: [u8]) -> u64 = "cc_documents_dir"
+    fn stamp(mut out: [u8]) -> u64 = "cc_stamp"
+}
+
+pub const MICROPHONE: i32 = 0
+pub const COMPUTER: i32 = 1
+pub const FILE: i32 = 2
+
+pub const SPEECH: i32 = 0
+pub const VOICE: i32 = 1
+pub const SPEAKERS: i32 = 2
+
+fn text(raw: [u8], n: u64) -> str { raw[0..n].to_str() ?? "" }
+
+pub fn last_error() -> str needs { Native } {
+    let raw: [u8; 512] = [0; 512]
+    let n = Native.error(mut raw)
+    text(raw, n)
+}
+
+pub fn backend() -> str needs { Native } {
+    let raw: [u8; 128] = [0; 128]
+    let n = Native.backend(mut raw)
+    text(raw, n)
+}
+
+pub fn audio_error() -> str needs { Native } {
+    let raw: [u8; 512] = [0; 512]
+    let n = Native.audio_error(mut raw)
+    text(raw, n)
+}
+
+pub fn device_names() -> Vec<str> needs { Native } {
+    let out: Vec<str> = []
+    let raw: [u8; 256] = [0; 256]
+    for i in 0..Native.devices() {
+        let n = Native.device_name(i, mut raw)
+        out.push(text(raw, n))
+    }
+    out
+}
+
+/// The folder the program is in, with forward slashes; "" if the system will not say.
+pub fn exe_dir() -> str needs { Native } {
+    let raw: [u8; 2048] = [0; 2048]
+    let n = Native.exe_dir(mut raw)
+    text(raw, n)
+}
+
+/// Where models, imported Bibles and settings live. Created on first use.
+pub fn data_dir() -> str needs { Native } {
+    let raw: [u8; 2048] = [0; 2048]
+    let n = Native.data_dir(mut raw)
+    text(raw, n)
+}
+
+/// The folder saved transcripts go to. Created on first use.
+pub fn documents_dir() -> str needs { Native } {
+    let raw: [u8; 2048] = [0; 2048]
+    let n = Native.documents_dir(mut raw)
+    text(raw, n)
+}
+
+/// The date and time now, fit for a file name: "2026-12-30 10.15".
+pub fn stamp() -> str needs { Native } {
+    let raw: [u8; 32] = [0; 32]
+    let n = Native.stamp(mut raw)
+    text(raw, n)
+}
+
+/// Transcribes one stretch of 16 kHz speech that began at `at` ms.
+pub fn transcribe(pcm: [f32], at: i64) -> Option<Vec<captions.transcript.Word>> needs { Native } {
+    let n = Native.transcribe(pcm, 1)
+    if n < 0 { return .None }
+    let out: Vec<captions.transcript.Word> = Vec.with_capacity(n.to_u64())
+    let raw: [u8; 256] = [0; 256]
+    for i in 0..n {
+        let (t0, t1): (i32, i32) = (0, 0)
+        let len = Native.word(i, mut raw, mut t0, mut t1)
+        if len <= 0 { continue }
+        let w = text(raw, len.to_u64()).trim().clone()
+        if !w.is_empty() { out.push(captions.transcript.Word { text: move w, t0: at + t0.to_i64(), t1: at + t1.to_i64() }) }
+    }
+    .Some(move out)
+}

@@ -1,0 +1,558 @@
+/// Norwegian: comparable word forms, the names of the books, and spoken references.
+///
+/// The Bible is the 1930 one, in the spelling of its day. People read it aloud, or a newer one, and
+/// the speech model writes today's spelling, so both are brought to one form here.
+namespace captions.norwegian
+
+/// Lower-case letters and digits only. Accents and the Swedish and German letters are folded.
+pub fn plain(w: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(w.len())
+    let i: u64 = 0
+    while i < w.len() {
+        let b = w.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) }
+        else if (b >= 97 && b <= 122) || captions.words.is_digit(b) { out.push_byte(b) }
+        else if b == 195 && i + 1 < w.len() {
+            let c = w.byte(i + 1)
+            i += 1
+            if c < 160 { c += 32 }
+            match c {
+                160 | 161 | 162 | 163 => out.push_byte(97)
+                164 | 166 => { out.push_byte(195); out.push_byte(166) }
+                165 => { out.push_byte(195); out.push_byte(165) }
+                167 => out.push_byte(99)
+                168 | 169 | 170 | 171 => out.push_byte(101)
+                172 | 173 | 174 | 175 => out.push_byte(105)
+                177 => out.push_byte(110)
+                178 | 179 | 180 | 181 => out.push_byte(111)
+                182 | 184 => { out.push_byte(195); out.push_byte(184) }
+                185 | 186 | 187 => out.push_byte(117)
+                188 | 189 => out.push_byte(121)
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+const SMALL: [str; 20] = [
+    "null", "en", "to", "tre", "fire", "fem", "seks", "sju", "åtte", "ni", "ti",
+    "elleve", "tolv", "tretten", "fjorten", "femten", "seksten", "sytten", "atten", "nitten",
+]
+const TENS: [str; 10] = ["", "ti", "tjue", "tretti", "førti", "femti", "seksti", "sytti", "åtti", "nitti"]
+
+/// The value of a number word: "seksten", "tjuetre", and as they were said before 1951, "treogtyve".
+pub fn number_word(w: str) -> Option<u64> {
+    match w {
+        "ett" | "ei" | "et" => return .Some(1)
+        "syv" => return .Some(7)
+        "tyve" => return .Some(20)
+        "tredve" => return .Some(30)
+        "førr" | "firti" => return .Some(40)
+        _ => {}
+    }
+    for i in 0..20u64 { if SMALL[i] == w { return .Some(i) } }
+    for i in 2..10u64 {
+        if TENS[i] == w { return .Some(i * 10) }
+        if w.starts_with(TENS[i]) {
+            let rest = w[TENS[i].len()..w.len()]
+            if rest == "syv" { return .Some(i * 10 + 7) }
+            for k in 1..10u64 { if SMALL[k] == rest || (k == 1 && rest == "ett") { return .Some(i * 10 + k) } }
+        }
+    }
+    let at = w.find("og") ?? return .None
+    if at == 0 { return .None }
+    let (a, z) = (w[0..at].clone(), w[at + 2..w.len()].clone())
+    let one = number_word(a) ?? return .None
+    let ten = number_word(z) ?? return .None
+    if one > 0 && one < 10 && ten >= 20 && ten % 10 == 0 { .Some(ten + one) } else { .None }
+}
+
+/// The comparable form of one word: today's spelling without its ending.
+pub fn norm(w: str) -> str {
+    let p = plain(w)
+    let n = p.len()
+    if n == 0 { return p }
+    if captions.words.is_digit(p.byte(0)) {
+        let v = std.num.parse_u64(p) ?? 1000
+        if v < 20 { return SMALL[v].clone() }
+        if v < 100 && v % 10 == 0 { return TENS[v / 10].clone() }
+        return p
+    }
+    match p {
+        "mig" => return "meg"
+        "dig" => return "deg"
+        "sig" => return "seg"
+        "eder" => return "dere"
+        "eders" | "deres" => return "deres"
+        "nu" => return "nå"
+        "hvad" => return "hva"
+        "gav" => return "ga"
+        "blev" => return "ble"
+        "nogen" | "noget" | "noe" => return "noen"
+        "kunde" => return "kunne"
+        "skulde" => return "skulle"
+        "vilde" => return "ville"
+        "blandt" | "iblandt" | "iblant" => return "blant"
+        "imellem" | "imellom" | "mellem" => return "mellom"
+        "drog" => return "dro"
+        "ennu" => return "ennå"
+        "mere" | "meir" => return "mer"
+        "frem" => return "fram"
+        "fader" => return "far"
+        "moder" => return "mor"
+        "broder" => return "bror"
+        "sten" => return "stein"
+        "ben" => return "bein"
+        "stener" | "stenene" | "stenen" => return "stein"
+        "syv" => return "sju"
+        "tyve" => return "tjue"
+        "tredve" => return "tretti"
+        "firti" => return "førti"
+        "mot" => return "imot"
+        "sprog" => return "språk"
+        "likesom" => return "liksom"
+        // Small words an ending must not be taken from.
+        "hans" | "dens" | "dets" | "oss" | "den" | "det" | "dem" | "der" | "her" | "men" | "enn" | "ikke" | "enten"
+        | "igjen" | "over" | "under" | "eller" | "etter" | "siden" | "ellers" | "hver" | "aldri" | "forat" | "idag"
+        | "imorgen" | "ihjel" | "avsted" | "dengang" | "jesus" | "kristus" | "moses" => return p
+        "efter" => return "etter"
+        "kristi" => return "kristus"
+        "jesu" => return "jesus"
+        "mose" => return "moses"
+        _ => {}
+    }
+    let s = p
+    if s.contains("øi") { s = s.replace("øi", "øy") }
+    if s.starts_with("op") && s.len() > 2 && !vowel(s.byte(2)) && s.byte(2) != 112 { s = "opp${s[2..s.len()]}" }
+    else if s == "op" { return "opp" }
+    if s.starts_with("efter") { s = "etter${s[5..s.len()]}" }
+    if s.starts_with("gjennem") { s = "gjennom${s[7..s.len()]}" }
+    if s.contains("sprog") { s = s.replace("sprog", "språk") }
+    let len = s.len()
+    let end = len
+    if len > 6 && s.ends_with("enes") { end = len - 4 }
+    else if len > 5 && (s.ends_with("ene") || s.ends_with("ens") || s.ends_with("ets") || s.ends_with("ers")) { end = len - 3 }
+    else if len > 4 && (s.ends_with("en") || s.ends_with("et") || s.ends_with("er")) { end = len - 2 }
+    else if len > 3 && s.ends_with("s") && !s.ends_with("ss") { end = len - 1 }
+    else if len > 4 && s.ends_with("a") { end = len - 1 }
+    if end > 3 && s.byte(end - 1) == 101 { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn vowel(b: u8) -> bool { match b { 97 | 101 | 105 | 111 | 117 | 121 | 195 => true, _ => false } }
+
+/// Words that were one in 1930 and are two today.
+pub fn pair(norm: str) -> Option<(str, str)> {
+    match norm {
+        "forat" => .Some(("for", "at"))
+        "idag" => .Some(("i", "dag"))
+        "imorgen" => .Some(("i", "morg"))
+        "ihjel" => .Some(("i", "hjel"))
+        "avsted" => .Some(("av", "sted"))
+        "dengang" => .Some(("den", "gang"))
+        _ => .None
+    }
+}
+
+/// Today's spelling of the commonest words in the 1930 Bible, for putting right a misheard word
+/// without making it look a century old.
+pub fn modern(w: str) -> str {
+    match plain(w) {
+        "mig" => "meg", "dig" => "deg", "sig" => "seg", "eder" => "dere", "eders" => "deres", "nu" => "nå"
+        "hvad" => "hva", "gav" => "ga", "blev" => "ble", "nogen" => "noen", "noget" => "noe", "kunde" => "kunne"
+        "skulde" => "skulle", "vilde" => "ville", "blandt" | "iblandt" => "blant", "imellem" | "mellem" => "mellom"
+        "drog" => "dro", "ennu" => "ennå", "mere" => "mer", "efter" => "etter", "op" => "opp", "gjennem" => "gjennom"
+        "forat" => "for at", "sprog" => "språk", "sten" => "stein"
+        _ => w.clone()
+    }
+}
+
+/// Words of the church that the translator gets wrong: a word in the English, what it makes of it,
+/// and what it should be. Collected by trying.
+const CHURCH: [(str, str, str); 13] = [
+    ("begotten", "eneste begavede", "enbårne"), ("begotten", "eneste født av", "enbårne av"), ("quick", "de raske og de døde", "levende og døde")
+    ("saints", "helgenene", "de hellige"), ("saints", "helgener", "hellige"), ("saints", "Sanktene", "De hellige"), ("charity", "Gavefrihet", "Kjærligheten")
+    ("flesh", "Fleskens", "Kjødets"), ("flesh", "fleskens", "kjødets"), ("flesh", "kjøttet", "kjødet"), ("flesh", "kjøtt", "kjød")
+    ("repent", "Bekjenn deg", "Omvend deg"), ("repent", "bekjenn deg", "omvend deg"),
+]
+
+/// A translation into Norwegian with those put right.
+pub fn church(english: str, translated: str) -> str {
+    let source = english.lower()
+    let out = translated.clone()
+    for x in CHURCH { if source.contains(x.0) && out.contains(x.1) { out = out.replace(x.1, x.2) } }
+    out
+}
+
+pub const BOOKS: [str; 66] = [
+    "1. Mosebok", "2. Mosebok", "3. Mosebok", "4. Mosebok", "5. Mosebok", "Josva", "Dommerne", "Rut",
+    "1. Samuelsbok", "2. Samuelsbok", "1. Kongebok", "2. Kongebok", "1. Krønikebok", "2. Krønikebok", "Esra", "Nehemja",
+    "Ester", "Job", "Salme", "Ordspråkene", "Forkynneren", "Høysangen", "Jesaja", "Jeremia",
+    "Klagesangene", "Esekiel", "Daniel", "Hosea", "Joel", "Amos", "Obadja", "Jona", "Mika", "Nahum",
+    "Habakkuk", "Sefanja", "Haggai", "Sakarja", "Malaki", "Matteus", "Markus", "Lukas", "Johannes", "Apostlenes gjerninger",
+    "Romerne", "1. Korinter", "2. Korinter", "Galaterne", "Efeserne", "Filipperne", "Kolosserne",
+    "1. Tessaloniker", "2. Tessaloniker", "1. Timoteus", "2. Timoteus", "Titus", "Filemon", "Hebreerne",
+    "Jakob", "1. Peter", "2. Peter", "1. Johannes", "2. Johannes", "3. Johannes", "Judas", "Åpenbaringen",
+]
+
+/// A book by the first part of its name. Numbered sets count from their first book.
+const NAMES: [(str, u64); 84] = [
+    ("mosebok", 0), ("moseboken", 0), ("moseboka", 0), ("mos", 0), ("josva", 5), ("dommerne", 6), ("dommernes", 6),
+    ("rut", 7), ("ruts", 7), ("ruth", 7), ("samuel", 8), ("samuels", 8), ("samuelsbok", 8), ("samuelsboken", 8),
+    ("kongebok", 10), ("kongeboken", 10), ("kongeboka", 10), ("krønikebok", 12), ("krønikeboken", 12), ("krønikeboka", 12),
+    ("esra", 14), ("nehemja", 15), ("nehemia", 15), ("ester", 16), ("job", 17), ("jobs", 17), ("salme", 18), ("salmen", 18),
+    ("salmene", 18), ("salmenes", 18), ("ordspråkene", 19), ("ordspråk", 19), ("ordsprogene", 19), ("forkynneren", 20),
+    ("forkynnerens", 20), ("høysangen", 21), ("høysang", 21), ("jesaja", 22), ("jesajas", 22), ("esaias", 22), ("esajas", 22),
+    ("jeremia", 23), ("jeremias", 23), ("klagesangene", 24), ("esekiel", 25), ("daniel", 26), ("daniels", 26), ("hosea", 27),
+    ("joel", 28), ("amos", 29), ("obadja", 30), ("jona", 31), ("jonas", 31), ("mika", 32), ("nahum", 33), ("habakkuk", 34),
+    ("habakuk", 34), ("sefanja", 35), ("haggai", 36), ("sakarja", 37), ("malaki", 38), ("matteus", 39), ("markus", 40),
+    ("lukas", 41), ("johannes", 42), ("apostelgjerningene", 43), ("romerne", 44), ("timoteus", 53), ("titus", 55), ("filemon", 56),
+    ("jakob", 58), ("jakobs", 58), ("åpenbaringen", 65), ("åpenbaringens", 65),
+    ("åpenbaringa", 65), ("åpenbaringsboken", 65), ("åpenbaringsboka", 65), ("apostelgjerninga", 43), ("apostelgjerningenes", 43),
+    ("ordspråka", 19), ("ordspråkenes", 19), ("predikeren", 20), ("predikerens", 20), ("sakarias", 37),
+]
+
+/// Books that are letters or gospels: "romer" with "ne", "brev" or "brevet" after it.
+const LETTERS: [(str, u64); 19] = [
+    ("romer", 44), ("korinter", 45), ("korint", 45), ("korintier", 45), ("galater", 47), ("efeser", 48), ("filipper", 49), ("kolosser", 50),
+    ("tessaloniker", 51), ("thessaloniker", 51), ("timoteus", 53), ("titus", 55), ("filemon", 56), ("hebreer", 57),
+    ("jakobs", 58), ("peters", 59), ("peter", 59), ("johannes", 42), ("judas", 64),
+]
+
+/// Only believed at the start of what was typed: "rom" is also Rome, and "fil" a file.
+const SHORT: [(str, u64); 30] = [
+    ("jos", 5), ("dom", 6), ("sam", 8), ("kong", 10), ("krøn", 12), ("esr", 14), ("neh", 15), ("sal", 18), ("ordsp", 19),
+    ("fork", 20), ("jes", 22), ("jer", 23), ("klag", 24), ("esek", 25), ("dan", 26), ("hos", 27), ("sak", 37), ("matt", 39),
+    ("mark", 40), ("luk", 41), ("joh", 42), ("apg", 43), ("rom", 44), ("kor", 45), ("gal", 47), ("ef", 48), ("kol", 50),
+    ("tess", 51), ("hebr", 57), ("åp", 65),
+]
+
+/// How many books a numbered set has.
+priv fn set_size(book: u64) -> u64 {
+    match book { 0 => 5, 8 | 10 | 12 | 45 | 51 | 53 | 59 => 2, 42 => 3, _ => 0 }
+}
+
+priv fn numbered(set: u64, n: u64) -> u64 { if set == 42 { 60 + n } else { set + n - 1 } }
+
+priv fn book_word(w: str, early: bool) -> Option<u64> {
+    for x in NAMES { if x.0 == w { return .Some(x.1) } }
+    for x in LETTERS {
+        if !w.starts_with(x.0) { continue }
+        match w[x.0.len()..w.len()].clone() { "ne" | "nes" | "brev" | "brevet" | "brevets" | "brevene" | "sbrev" | "sbrevet" | "sbrevene" => return .Some(x.1), _ => {} }
+    }
+    if w.ends_with("evangeliet") || w.ends_with("evangeliets") {
+        let k = w.find("evangeliet") ?? 0
+        match w[0..k].clone() { "matteus" => return .Some(39), "markus" => return .Some(40), "lukas" => return .Some(41), "johannes" => return .Some(42), _ => {} }
+    }
+    if early {
+        for x in SHORT { if x.0 == w { return .Some(x.1) } }
+        if w == "tim" { return .Some(53) }
+        if w == "pet" { return .Some(59) }
+        if w == "jak" { return .Some(58) }
+        if w == "fil" { return .Some(49) }
+    }
+    .None
+}
+
+/// A set of books or a letter whose name was written in two words, "Romer brevet", or stands without
+/// "brev" after its number, "1. Peter": the book and the word after it.
+priv fn set_at(words: [captions.refs.Word], i: u64, early: bool, nth: u64) -> Option<(u64, u64)> {
+    let n = words.len()
+    let w = words[i].text
+    if i + 1 < n && words[i].mark == 0 && words[i + 1].text.starts_with("brev") {
+        for x in LETTERS { if x.0 == w { return .Some((x.1, i + 2)) } }
+        // "Romene" are rooms, but not when they write letters.
+        if w == "romene" || w == "romerene" { return .Some((44, i + 2)) }
+    }
+    if book_word(w, early) is .Some(book) { return .Some((book, i + 1)) }
+    if nth > 0 { match w { "peter" | "peters" => return .Some((59, i + 1)), "korinter" => return .Some((45, i + 1)), "tessaloniker" | "thessaloniker" => return .Some((51, i + 1)), _ => {} } }
+    .None
+}
+
+/// "Første" is 1, and so is "1." before a name.
+priv fn ordinal(w: captions.refs.Word) -> u64 {
+    match w.text {
+        "første" => 1, "andre" | "annen" | "annet" => 2, "tredje" => 3, "fjerde" => 4, "femte" => 5, "sjette" => 6
+        "sjuende" | "syvende" => 7, "åttende" => 8, "niende" => 9, "tiende" => 10, "ellevte" => 11, "tolvte" => 12
+        "trettende" => 13, "fjortende" => 14, "femtende" => 15, "sekstende" => 16, "syttende" => 17, "attende" => 18
+        "nittende" => 19, "tjuende" | "tyvende" => 20
+        _ => if w.mark == 46 && captions.words.is_digit(w.text.byte(0)) { std.num.parse_u64(w.text) ?? 0 } else { compound(w.text) }
+    }
+}
+
+/// "Tjuetredje" is 23, and "trettiende" 30.
+priv fn compound(w: str) -> u64 {
+    for i in 2..10u64 {
+        if !w.starts_with(TENS[i]) { continue }
+        match w[TENS[i].len()..w.len()].clone() {
+            "ende" => return i * 10, "første" => return i * 10 + 1, "andre" => return i * 10 + 2, "tredje" => return i * 10 + 3, "fjerde" => return i * 10 + 4
+            "femte" => return i * 10 + 5, "sjette" => return i * 10 + 6, "sjuende" | "syvende" => return i * 10 + 7, "åttende" => return i * 10 + 8
+            "niende" => return i * 10 + 9
+            _ => {}
+        }
+    }
+    0
+}
+
+priv fn is_chapter(w: str) -> bool { match w { "kapittel" | "kapitlet" | "kapittelet" | "kapitel" | "kap" => true, _ => false } }
+priv fn is_verse(w: str) -> bool { match w { "vers" | "verset" | "versene" | "versa" => true, _ => false } }
+priv fn is_psalm(w: str) -> bool { w == "salme" || w == "salmen" }
+/// 1 for the next chapter, -1 for the one before.
+priv fn step(w: str) -> str { match w { "neste" => "next", "følgende" => "following", "forrige" | "foregående" => "previous", _ => "" } }
+/// What is done by a writer of the Bible, or in a book of it.
+priv fn tells(w: str) -> bool {
+    match w {
+        "sier" | "sa" | "skriver" | "skrev" | "forteller" | "fortalte" | "beskriver" | "beskrev" | "forklarer" | "forklarte" | "nevner"
+        | "nevnte" | "snakker" | "snakket" | "taler" | "talte" | "siterer" | "gjengir" | "fortsetter" | "minner" => true
+        _ => false
+    }
+}
+/// "Sin", as in "Lukas sin fortelling".
+priv fn own(w: str) -> bool { match w { "sin" | "sitt" | "si" | "sine" => true, _ => false } }
+/// "The beginning" and "the end" in the words of `refs`. Without its article it needs a place after it.
+priv fn edge(w: str, next: str) -> str {
+    let of = next == "i" || next == "av" || next == "på" || next == "til"
+    match w {
+        "begynnelsen" | "starten" | "åpningen" | "innledningen" => "#begin", "begynnelse" => if of { "#begin" } else { "" }
+        "slutten" | "avslutningen" => "#end", _ => ""
+    }
+}
+priv fn is_book(w: str) -> bool { match w { "bok" | "boken" | "boka" | "brev" | "brevet" | "brevene" | "evangelium" | "evangeliet" | "profeti" | "ordspråk" | "høysang" => true, _ => false } }
+
+/// A book's name at word `i`, however many words it takes: the book, its number in a set or 0,
+/// and the word after it.
+priv fn name_at(words: [captions.refs.Word], i: u64) -> Option<(u64, u64, u64)> {
+    let n = words.len()
+    let w = words[i].text
+    if (w == "apostlenes" || w == "apostelenes") && i + 1 < n && words[i + 1].text.starts_with("gjerning") { return .Some((43, 0, i + 2)) }
+    if w == "salomos" && i + 1 < n {
+        if words[i + 1].text.starts_with("ordspr") { return .Some((19, 0, i + 2)) }
+        if words[i + 1].text.starts_with("høysang") { return .Some((21, 0, i + 2)) }
+        return .None
+    }
+    let nth = ordinal(words[i])
+    if nth == 0 && i + 1 < n && words[i].mark == 0 && w.len() == 1 && captions.words.is_digit(w.byte(0)) { nth = std.num.parse_u64(w) ?? 0 }
+    if nth > 0 && nth < 6 && i + 1 < n {
+        // "Første Mosebok", and "første brev til korinterne".
+        let j = i + 1
+        if (words[j].text == "brev" || words[j].text == "brevet") && j + 2 < n && words[j + 1].text == "til" { j += 2 }
+        if set_at(words, j, i < 2, nth) is .Some(x) {
+            let set = x.0
+            if nth > set_size(set) { return .None }
+            j = x.1
+            if j < n && words[j - 1].mark == 0 && is_book(words[j].text) { j += 1 }
+            return .Some((numbered(set, nth), nth, j))
+        }
+        return .None
+    }
+    // "Mose første bok".
+    if (w == "mose" || w == "moses") && i + 2 < n && (words[i + 2].text == "bok" || words[i + 2].text == "boken") {
+        let k = ordinal(words[i + 1])
+        return if k > 0 && k <= 5 { .Some((k - 1, k, i + 3)) } else { .None }
+    }
+    let (book, j): (u64, u64) = (0, i + 1)
+    if set_at(words, i, i < 2, 0) is .Some(x) { book = x.0; j = x.1 }
+    else if (w == "judas" || w == "peters" || (w == "peter" && i + 1 < n && own(words[i + 1].text))) && i + 1 < n { book = if w == "judas" { 64 } else { 59 } }
+    else { return .None }
+    // "Lukas sitt evangelium" and "Johannes sitt første brev".
+    if j + 1 < n && words[j - 1].mark == 0 && own(words[j].text) && (is_book(words[j + 1].text) || (j + 2 < n && ordinal(words[j + 1]) > 0 && is_book(words[j + 2].text))) { j += 1 }
+    // "Johannes første brev".
+    if set_size(book) > 0 && j + 1 < n && (words[j + 1].text == "brev" || words[j + 1].text == "bok") {
+        let k = ordinal(words[j])
+        if k > 0 && k <= set_size(book) { return .Some((numbered(book, k), k, j + 2)) }
+    }
+    if book == 42 && j < n && words[j].text == "åpenbaring" { return .Some((65, 0, j + 1)) }
+    let titled = j < n && words[j - 1].mark != 46 && is_book(words[j].text)
+    if titled { j += 1 }
+    // Judas is a man before he is a letter, and "Mosebok" alone is no book.
+    if book == 64 && !titled && j == i + 1 && !w.ends_with("brevet") && !(j < n && is_verse(words[j].text)) { return .None }
+    if set_size(book) > 0 && book != 42 { return .None }
+    .Some((book, 0, j))
+}
+
+/// A number at word `i`: digits, "seksten", "tjue tre", "hundre og nitten".
+priv fn number_at(words: [captions.refs.Word], i: u64) -> Option<(u64, u64)> {
+    let w = words[i].text
+    let n = words.len()
+    let hundred = w == "hundre" || w == "etthundre"
+    let j = i + 1
+    if (w == "ett" || w == "et" || w == "en") && j < n && words[j].text == "hundre" { hundred = true; j += 1 }
+    if hundred {
+        if j < n && words[j].text == "og" { j += 1 }
+        if j < n && number_word(words[j].text) is .Some(v) {
+            if v > 0 && v < 100 {
+                if v >= 20 && v % 10 == 0 && words[j].mark == 0 && j + 1 < n && number_word(words[j + 1].text) is .Some(u) {
+                    if u > 0 && u < 10 { return .Some((100 + v + u, j + 2)) }
+                }
+                return .Some((100 + v, j + 1))
+            }
+        }
+        return .Some((100, if words[j - 1].text == "og" { j - 1 } else { j }))
+    }
+    let v = number_word(w)?
+    if v >= 20 && v % 10 == 0 && words[i].mark == 0 && j < n && number_word(words[j].text) is .Some(u) {
+        if u > 0 && u < 10 { return .Some((v + u, j + 1)) }
+    }
+    .Some((v, j))
+}
+
+priv fn as_nth(n: u64) -> str {
+    match n {
+        1 => "first", 2 => "second", 3 => "third", 4 => "fourth", 5 => "fifth", 6 => "sixth", 7 => "seventh", 8 => "eighth", 9 => "ninth", 10 => "tenth"
+        _ => "${n}th"
+    }
+}
+
+/// The words of a sentence as `refs` knows them, so that one grammar serves both languages:
+/// "Johannes første brev, tredje kapittel" becomes the book 1 John, "chapter", "3". A word that has
+/// nothing to do with references becomes "_". Every word keeps its place in the text.
+pub fn as_english(words: [captions.refs.Word], at: [(u64, u64)]) -> (Vec<captions.refs.Word>, Vec<(u64, u64)>) {
+    let out: Vec<captions.refs.Word> = []
+    let spots: Vec<(u64, u64)> = []
+    let n = words.len()
+    let i: u64 = 0
+    while i < n {
+        let w = words[i].text
+        let last = if out.is_empty() { "" } else { out[out.len() - 1].text.clone() }
+        // "Vers 6. Salme 23" is a verse and the end of a sentence, not the sixth psalm.
+        let digits = captions.words.is_digit(w.byte(0))
+        let k = out.len()
+        let counted = k > 0 && (captions.words.is_digit(last.byte(0)) || ((last == "to" || last == "and") && k > 1 && out[k - 2].mark != 46 && captions.words.is_digit(out[k - 2].text.byte(0))))
+        let closes = digits && (last == "verse" || last == "chapter" || (words[i].mark == 46 && i + 1 < n && !is_chapter(words[i + 1].text) && (counted || (k > 0 && out[k - 1].book is .Some(_)))))
+        // "Den 23. salme".
+        if !closes && ordinal(words[i]) > 0 && i + 1 < n && is_psalm(words[i + 1].text) {
+            out.push(captions.refs.Word { text: as_nth(ordinal(words[i])), mark: 0, capital: words[i].capital })
+            out.push(captions.refs.Word { text: "psalm", mark: words[i + 1].mark, capital: false })
+            spots.push(at[i])
+            spots.push(at[i + 1])
+            i += 2
+            continue
+        }
+        // A name of one word or more.
+        if !closes && name_at(words, i) is .Some(x) {
+            let (book, nth, end) = x
+            let text = if w == "salmen" && end == i + 1 { "psalm" } else { "#" }
+            // "Romerne" are a people as well as a letter, unless somebody writes to them.
+            let people = end == i + 1 && w.ends_with("erne") && book >= 44 && book <= 57
+            let edged = last == "of" && out.len() > 1 && (out[out.len() - 2].text == "#begin" || out[out.len() - 2].text == "#end")
+            // Nobody is called "Romerbrevet", however it is spelled.
+            let sure = end > i + 1 || w.contains("brev") || w.contains("evangeli") || w.contains("bok")
+            let capital = if people { last == "to" || last == "in" || edged } else { words[i].capital || sure }
+            // "Slutten av Jobs liv" is not in the book of Job.
+            let life = edged && !sure && words[i].mark == 0 && end < n && (own(words[end].text) || (w.ends_with("s") && match w { "jobs" | "ruts" | "daniels" | "jeremias" | "jesajas" | "samuels" | "jakobs" | "jonas" => true, _ => false }))
+            if life && !is_chapter(words[end].text) && !captions.words.is_digit(words[end].text.byte(0)) {
+                out.push(captions.refs.Word { text: "_", mark: 0 })
+                spots.push(at[i])
+                i += 1
+                continue
+            }
+            out.push(captions.refs.Word { text, mark: words[end - 1].mark, capital, book: .Some((book, nth)) })
+            spots.push((at[i].0, at[end - 1].1))
+            i = end
+            continue
+        }
+        // "Salme nummer 23".
+        if (w == "nummer" || w == "nr") && !out.is_empty() && (out[out.len() - 1].book is .Some(_) || last == "chapter" || last == "verse") && i + 1 < n && (captions.words.is_digit(words[i + 1].text.byte(0)) || number_at(words, i + 1) is .Some(_)) { i += 1; continue }
+        // "Det nest siste verset".
+        if w == "nest" && i + 1 < n && words[i + 1].text == "siste" {
+            out.push(captions.refs.Word { text: "penultimate", mark: words[i + 1].mark })
+            spots.push((at[i].0, at[i + 1].1))
+            i += 2
+            continue
+        }
+        // "Det tredje kapittel", "det 16. verset".
+        let nth = if closes { 0 } else { ordinal(words[i]) }
+        if nth > 0 && i + 1 < n && (is_chapter(words[i + 1].text) || is_verse(words[i + 1].text)) {
+            let chapter = is_chapter(words[i + 1].text)
+            // "Johannes, det tredje kapittel": nothing may stand between a book and its chapter.
+            let after = out.len() > 0 && out[out.len() - 1].book is .Some(_)
+            if chapter && last == "the" && out.len() > 1 && out[out.len() - 2].book is .Some(_) { after = true; out.truncate(out.len() - 1); spots.truncate(spots.len() - 1) }
+            out.push(captions.refs.Word { text: if after && chapter { "chapter" } else { as_nth(nth) }, mark: 0, capital: words[i].capital })
+            out.push(captions.refs.Word { text: if after && chapter { "$nth" } else if chapter { "chapter" } else { "verse" }, mark: words[i + 1].mark, capital: false })
+            spots.push(at[i])
+            spots.push(at[i + 1])
+            i += 2
+            continue
+        }
+        // "De to siste versene" and "de siste to versene".
+        if i + 2 < n && is_verse(words[i + 2].text) && (words[i + 1].text == "siste" || words[i + 1].text == "første") {
+            let many = if captions.words.is_digit(w.byte(0)) { std.num.parse_u64(w) ?? 0 } else { number_word(w) ?? 0 }
+            if many > 0 {
+                out.push(captions.refs.Word { text: if words[i + 1].text == "siste" { "last" } else { "first" }, mark: 0, capital: words[i].capital })
+                out.push(captions.refs.Word { text: "$many", mark: 0, capital: false })
+                spots.push(at[i])
+                spots.push(at[i + 1])
+                i += 2
+                continue
+            }
+        }
+        if w == "til" && i + 2 < n && words[i + 1].text == "og" && words[i + 2].text == "med" {
+            out.push(captions.refs.Word { text: "to", mark: 0, capital: false })
+            spots.push((at[i].0, at[i + 2].1))
+            i += 3
+            continue
+        }
+        if digits {
+            // "Johannes 3,16" and "3.16" are written with a colon in English.
+            let mark = words[i].mark
+            let close = i + 1 < n && at[i].1 + 1 == at[i + 1].0
+            let follows = !out.is_empty() && (out[out.len() - 1].book is .Some(_) || last == "chapter")
+            if follows && i + 1 < n && captions.words.is_digit(words[i + 1].text.byte(0)) && ((mark == 46 && close) || (mark == 44 && (close || at[i].1 + 2 == at[i + 1].0))) { mark = 58 }
+            out.push(captions.refs.Word { text: w.clone(), mark, capital: false })
+            spots.push(at[i])
+            i += 1
+            continue
+        }
+        // "En" is also "a", so it only counts where a number must stand.
+        let article = w == "en" || w == "ett" || w == "et" || w == "ei"
+        if !article || last == "chapter" || last == "verse" || (i + 1 < n && words[i + 1].text == "hundre") {
+            if number_at(words, i) is .Some(x) {
+                out.push(captions.refs.Word { text: "${x.0}", mark: words[x.1 - 1].mark, capital: words[i].capital })
+                spots.push((at[i].0, at[x.1 - 1].1))
+                i = x.1
+                continue
+            }
+        }
+        let next = if i + 1 < n && words[i].mark == 0 { words[i + 1].text.clone() } else { "" }
+        let text = if edge(w, next) != "" { edge(w, next) } else if is_chapter(w) { "chapter" } else if is_verse(w) { "verse" } else if tells(w) { "says" }
+        else if i + 1 < n && is_chapter(words[i + 1].text) && step(w) != "" { step(w) } else {
+            match w {
+                // "På slutten av" and "innledningen til" a book, or the end "på" a chapter.
+                "på" | "til" if last == "#begin" || last == "#end" => "of"
+                "etter" => if last == "gospel" { "according" } else { "after" }
+                "før" => "before", "leser" => "read", "synger" | "synge" | "sang" => "sing"
+                "i" => "in", "av" => "of", "fra" => "from", "til" => "to", "og" => "and"
+                "den" | "det" | "de" => "the", "siste" => "last", "første" => "first"
+                "evangeliet" => "gospel", "boken" | "boka" | "bok" => "book", "brevet" | "brev" => "letter"
+                "evangelisten" => "saint", "profeten" => "prophet", "paulus" => "pauls", "denne" | "dette" => "this", "ifølge" => "according"
+                "med" => "with", "for" => "for", "sitt" | "sin" | "sine" | "si" | "hans" => "his", "mitt" | "vårt" | "ditt" | "hennes" | "deres" => "my"
+                _ => "_"
+            }
+        }
+        out.push(captions.refs.Word { text: move text, mark: words[i].mark, capital: words[i].capital })
+        spots.push(at[i])
+        i += 1
+    }
+    (out, spots)
+}
+
+test "the old spelling and today's share a form" {
+    for (a, b) in [("mig", "meg"), ("efter", "etter"), ("øine", "øynene"), ("opreist", "oppreist"), ("Sønn", "sønnen"), ("HERREN", "Herrens"), ("elsket", "elsker"), ("hvad", "hva"), ("syv", "7"), ("tyve", "20"), ("sprog", "språk"), ("forstå", "Forstå"), ("Ånds", "ånd")] {
+        assert norm(a) == norm(b)
+    }
+    assert norm("hans") != norm("han") && norm("den") != norm("det")
+}
+
+test "number words" {
+    for (w, n) in [("seksten", 16u64), ("tjuetre", 23), ("treogtyve", 23), ("åttiåtte", 88), ("førti", 40), ("syv", 7)] { assert number_word(w) == .Some(n) }
+    assert number_word("bok") == .None
+}
+
+test "church words the translator gets wrong are put right" {
+    assert church("He gave his only begotten Son.", "Han ga sin eneste begavede sønn.") == "Han ga sin enbårne sønn."
+    assert church("Greet all the saints.", "Hils alle helgener.") == "Hils alle hellige."
+    // Meat for dinner stays meat.
+    assert church("We ate meat.", "Vi spiste kjøtt.") == "Vi spiste kjøtt."
+}

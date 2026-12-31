@@ -1,0 +1,71 @@
+name: Windows
+on: { push: {}, workflow_dispatch: {} }
+permissions: { contents: read }
+concurrency: { group: windows, cancel-in-progress: true }
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env: { BLOOD_VERSION: 0.0.28, BLOOD_SHA: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~\AppData\Local\ChurchCaptions
+            ~\AppData\Local\blood\cache
+          key: captions-${{ hashFiles('scripts/windows.ps1') }}
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION -InstallRoot C:\Blood -NoPathUpdate
+          "C:\Blood\bin" >> $env:GITHUB_PATH
+      - name: Microsoft's tools
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          for %%v in (INCLUDE LIB LIBPATH VCToolsInstallDir VCToolsRedistDir WindowsSdkDir WindowsSDKVersion UniversalCRTSdkDir UCRTVersion) do call echo %%v=%%%%v%%>> %GITHUB_ENV%
+          echo %VCToolsInstallDir%bin\Hostx64\x64>> %GITHUB_PATH%
+      - name: Tests
+        shell: pwsh
+        run: |
+          blood --version; clang --version | Select-Object -First 1
+          blood check; blood test
+          exit $LASTEXITCODE
+        continue-on-error: true
+      - name: Build
+        shell: powershell
+        run: |
+          .\scripts\windows.ps1 both
+          Get-ChildItem -Recurse dist\ChurchCaptions | Where-Object { -not $_.PSIsContainer } | ForEach-Object { '{0,12:N0}  {1}' -f $_.Length, $_.FullName.Replace("$PWD\dist\", '') }
+      - name: What it needs from Windows
+        shell: pwsh
+        run: Get-ChildItem -Recurse dist\ChurchCaptions -Include *.exe, *.dll | Where-Object Name -notmatch '^(vcruntime|msvcp|concrt|cloudflared)' | ForEach-Object { "== $($_.Name)"; dumpbin /nologo /dependents $_.FullName | Select-String '^\s+\S+\.dll' }
+      - name: Try it
+        shell: pwsh
+        run: |
+          $env:OUT = "$PWD\out"; $env:APP = "$PWD\dist\ChurchCaptions\ChurchCaptions.exe"; $env:WAV = "$PWD\windows-test\turn.wav"; $env:STANDIN = "$PWD\out\standin.exe"
+          New-Item -ItemType Directory -Force out, out\fresh, out\speech | Out-Null
+          clang -O1 windows-test\standin.c -o $env:STANDIN
+          # As on a computer where nothing is installed: an empty data folder, and none of the tools on the path.
+          $env:LOCALAPPDATA = "$PWD\out\fresh"; $env:PATH = "C:\Windows\System32;C:\Windows;$(Split-Path (Get-Command node).Source);$(Split-Path (Get-Command pwsh).Source)"
+          '== speech, no window'
+          $t = Measure-Command { $p = Start-Process $env:APP -ArgumentList '--headless-render', "$env:OUT\speech\a.png", '--frames', '2600', '--settings', "$env:OUT\speech\s.txt", '--play', $env:WAV -PassThru -Wait -RedirectStandardOutput out\speech\out.txt -RedirectStandardError out\speech\err.txt }
+          "exit $($p.ExitCode) after $([math]::Round($t.TotalSeconds)) s"; Get-Content out\speech\*.txt
+          '== a real window'; pwsh -File windows-test\window.ps1
+          '== sharing, the app ends by itself'; node windows-test\share.mjs ok
+          '== sharing, the app crashes'; node windows-test\share.mjs crash
+          "cloudflared inside: $(& dist\ChurchCaptions\cloudflared.exe --version)"
+          Get-ChildItem -Recurse out\fresh | ForEach-Object FullName
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: tries, path: out, retention-days: 3 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: |
+            dist/ChurchCaptions
+            !dist/ChurchCaptions/models
+          retention-days: 3

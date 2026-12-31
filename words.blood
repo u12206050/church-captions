@@ -1,0 +1,141 @@
+/// Turns spoken or printed words into comparable forms, so that "believeth", "believes" and
+/// "believe" (KJV, a preacher's NKJV, a modern translation) all meet in the middle. The Norwegian
+/// forms are in `norwegian.blood`.
+namespace captions.words
+
+/// One word of a text: its comparable form and where it sits in the original.
+pub struct Token {
+    pub norm: str
+    pub start: u64
+    pub end: u64
+}
+
+pub fn is_letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128 }
+pub fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+pub fn is_word_byte(b: u8) -> bool { is_letter(b) || is_digit(b) }
+
+const TENS: [str; 10] = ["", "ten", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+const SMALL: [str; 20] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+]
+
+/// The value of a spoken number word (0 to 19 and the tens).
+pub fn number_word(w: str) -> Option<u64> {
+    for i in 0..20u64 { if SMALL[i] == w { return .Some(i) } }
+    for i in 2..10u64 { if TENS[i] == w { return .Some(i * 10) } }
+    .None
+}
+
+/// Lower-case letters and digits only: "God's," becomes "gods".
+pub fn plain(w: str, lang: captions.language.Language = .English) -> str {
+    if lang is .Norwegian { return captions.norwegian.plain(w) }
+    let out = ""
+    for i in 0..w.len() {
+        let b = w.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else if (b >= 97 && b <= 122) || is_digit(b) { out.push_byte(b) }
+    }
+    out
+}
+
+/// The comparable form of one word.
+pub fn norm(w: str, lang: captions.language.Language = .English) -> str {
+    if lang is .Norwegian { return captions.norwegian.norm(w) }
+    let p = plain(w)
+    let n = p.len()
+    if n == 0 { return p }
+    if is_digit(p.byte(0)) {
+        let v = std.num.parse_u64(p) ?? 1000
+        if v < 20 { return SMALL[v].clone() }
+        if v < 100 && v % 10 == 0 { return TENS[v / 10].clone() }
+        return p
+    }
+    match p {
+        "thee" | "thou" | "ye" => return "you"
+        "thy" | "thine" => return "your"
+        "hath" | "hast" | "has" => return "have"
+        "doth" | "dost" | "does" => return "do"
+        "saith" | "says" | "sayeth" => return "say"
+        "art" => return "are"
+        "shalt" => return "shall"
+        "wilt" => return "will"
+        "unto" => return "to"
+        "spake" => return "spoke"
+        "heavens" => return "heaven"
+        "an" => return "a"
+        _ => {}
+    }
+    let end = n
+    if n > 5 && p.ends_with("eth") { end = n - 3 }
+    else if n > 5 && p.ends_with("ing") { end = n - 3 }
+    else if n > 4 && p.ends_with("ed") { end = n - 2 }
+    else if n > 4 && p.ends_with("es") { end = n - 2 }
+    else if n > 3 && p.ends_with("s") && !p.ends_with("ss") { end = n - 1 }
+    if end > 3 && p.byte(end - 1) == 101 { end -= 1 }
+    p[0..end].clone()
+}
+
+/// Splits `text` into words. Apostrophes stay inside a word; the KJV's [supplied] brackets and
+/// paragraph signs fall away.
+pub fn tokens(text: str, lang: captions.language.Language = .English) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if !in_word(text, i, lang) { i += 1; continue }
+        let start = i
+        while i < n && (in_word(text, i, lang) || joins(text, i)) { i += 1 }
+        let w = norm(text[start..i], lang)
+        // Two words today, one in 1930: "forat" is "for at".
+        if lang is .Norwegian && captions.norwegian.pair(w) is .Some(p) {
+            out.push(Token { norm: p.0.clone(), start, end: i })
+            w = p.1.clone()
+        }
+        if !w.is_empty() { out.push(Token { norm: move w, start, end: i }) }
+    }
+    out
+}
+
+/// Whether byte `i` is part of a letter or digit. In English only ASCII counts; Norwegian adds the
+/// letters of Western Europe, which are two bytes that begin with 195.
+pub fn in_word(t: str, i: u64, lang: captions.language.Language) -> bool {
+    let b = t.byte(i)
+    if b < 128 { return is_word_byte(b) }
+    if lang is .English { return false }
+    let second = i > 0 && t.byte(i - 1) == 195
+    if !second && b != 195 { return false }
+    // But not the signs for times and divided by.
+    let last = if second { b } else if i + 1 < t.len() { t.byte(i + 1) } else { 0 }
+    last != 151 && last != 183
+}
+
+priv fn starts_word(t: str, i: u64) -> bool {
+    let b = t.byte(i)
+    b < 128 && is_word_byte(b)
+}
+
+/// An apostrophe (straight, or the three bytes of a curly one) between two letters.
+priv fn joins(t: str, i: u64) -> bool {
+    let b = t.byte(i)
+    if b == 39 { return i + 1 < t.len() && starts_word(t, i + 1) }
+    if b == 226 { return i + 3 < t.len() && t.byte(i + 1) == 128 && t.byte(i + 2) == 153 && starts_word(t, i + 3) }
+    if b == 128 { return i > 0 && t.byte(i - 1) == 226 && i + 2 < t.len() && t.byte(i + 1) == 153 && starts_word(t, i + 2) }
+    b == 153 && i > 1 && t.byte(i - 1) == 128 && t.byte(i - 2) == 226 && i + 1 < t.len() && starts_word(t, i + 1)
+}
+
+test "old and new wording share a form" {
+    assert norm("believeth") == norm("believes")
+    assert norm("believing") == norm("believe")
+    assert norm("loved,") == norm("loves")
+    assert norm("Thou") == "you" && norm("hath") == norm("has")
+    assert norm("40") == "forty" && norm("12") == "twelve" && norm("153") == "153"
+}
+
+test "tokens keep their place in the text" {
+    let t = "The LORD [is] my shepherd; God’s Son, don't"
+    let w = tokens(t)
+    assert w.len() == 8
+    assert t[w[2].start..w[2].end] == "is"
+    assert w[5].norm == "god"
+    assert t[w[7].start..w[7].end] == "don't"
+}

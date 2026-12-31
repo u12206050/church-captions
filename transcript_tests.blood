@@ -1,0 +1,76 @@
+namespace captions.transcript
+
+/// Words of `text`, 300 ms apart from `at`.
+fn say(at: i64, text: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let t = at
+    for w in text.split(" ") { out.push(Word { text: w.clone(), t0: t, t1: t + 280 }); t += 300 }
+    out
+}
+
+fn shape(t: Transcript) -> str {
+    let out = ""
+    for p in t.paragraphs { out.push("[${t.name(p.speaker)}] ${p.text}\n") }
+    out
+}
+
+test "a revision replaces the end and keeps the start" {
+    let t = Transcript {}
+    let _ = t.hear(0, say(0, "Grace and peas"), 0)
+    let _ = t.hear(0, say(0, "Grace and peace to you."), 900)
+    assert t.settled == 3
+    let _ = t.hear(3000, say(3000, "Let us pray"), 3000)
+    assert shape(t) == "[Speaker] Grace and peace to you. Let us pray\n"
+    let _ = t.hear(3000, say(3000, "Let us pray."), 9000)
+    assert t.paragraphs.len() == 1 && t.paragraphs[0].text.ends_with("Let us pray.")
+}
+
+test "speakers split paragraphs at the sentence end, even when the turn is a word late" {
+    let t = Transcript {}
+    let _ = t.hear(0, say(0, "Please stand with me. Thank you pastor and good morning all."), 0)
+    // The change is really after "me." at 1200 ms; the model says 1550.
+    t.set_turns(0, [Turn { speaker: 1, t0: 0, t1: 1550 }, Turn { speaker: 2, t0: 1550, t1: 9000 }])
+    assert shape(t) == "[Speaker 1] Please stand with me.\n[Speaker 2] Thank you pastor and good morning all.\n"
+    t.rename(2, " Anna ")
+    assert shape(t).contains("[Anna] Thank you")
+    assert t.people() == ["Speaker 1", "Anna"]
+    // Two voices with one name are one person.
+    t.rename(1, "Anna")
+    assert t.paragraphs.len() == 1
+}
+
+test "one paragraph can be given to somebody else, and stays theirs" {
+    let t = Transcript {}
+    let _ = t.hear(0, say(0, "Please stand with me."), 0)
+    let _ = t.hear(9000, say(9000, "Good morning all."), 0)
+    t.set_turns(0, [Turn { speaker: 1, t0: 0, t1: 20000 }])
+    assert t.paragraphs.len() == 2
+    t.reassign(1, "Grace")
+    assert shape(t) == "[Speaker 1] Please stand with me.\n[Grace] Good morning all.\n"
+    t.set_turns(8000, [Turn { speaker: 1, t0: 0, t1: 21000 }])
+    assert shape(t).contains("[Grace] Good morning all.")
+    assert t.to_text() == "Speaker 1:\nPlease stand with me.\n\nGrace:\nGood morning all.\n\n"
+}
+
+test "the latest sentences" {
+    let t = Transcript {}
+    let _ = t.hear(0, say(0, "One is here. Two is here. Three is he"), 0)
+    assert t.last_sentences(1) == 6
+    assert t.last_sentences(2) == 3
+    assert t.last_sentences(9) == 0
+}
+
+test "words written together stay whole, and what was heard can still be corrected" {
+    let t = Transcript {}
+    let _ = t.hear(0, say(0, "Turn to John one. Verse six"), 1500)
+    t.write(0, [Written { from: 2, to: 5, text: "John 1:6" }])
+    assert shape(t) == "[Speaker] Turn to John 1:6\n"
+    assert t.whole(5) == 2 && t.whole(1) == 1
+    // The full stop inside it does not count as the end of a sentence.
+    assert t.last_sentences(1) == 0
+    let _ = t.hear(1200, say(1200, "Verse sixteen says this."), 1500)
+    t.write(0, [Written { from: 2, to: 5, text: "John 1:16" }])
+    assert shape(t) == "[Speaker] Turn to John 1:16 says this.\n"
+    t.write(0, [])
+    assert shape(t) == "[Speaker] Turn to John one. Verse sixteen says this.\n"
+}

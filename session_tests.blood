@@ -1,0 +1,412 @@
+namespace captions.session
+
+const SERMON: str = "Good morning everyone. We have been walking through the Gospel of John together these last few weeks, and most of you could say this passage in your sleep. Please turn with me to John chapter 3, verse 16. For God so loved the world that He gave His only begotten Son, that whoever believes in Him should not perish but have everlasting life. Now I want you to notice something about that sentence. It begins with God. Thank you, Pastor. Our second reading is from the prophet Isaiah, chapter 40. But those who weight on the Lord shall renew their strength, they shall mount up with wings like eagles, they shall run and not be weary, they shall walk and not faint. That is the word of the Lord. When Nebuchadnezer threw three men into the furnace he saw a fourth. Turn to Philippians four, verses 6 and 7. Be anxious for nothing, but in everything by prayer and supplication, with thanksgiving, let your requests be made known to God; and the peace of God, which surpasses all understanding, will guard your hearts and minds through Christ Jesus. Amen."
+
+fn bible() -> captions.bible.Bible needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let b = captions.bible.Bible {}
+    for n in ["KJV", "BSB", "WEB"] { assert b.add(n, std.sys.Fs.read_text("assets/bibles/$n.txt")?) }
+    b.finish()
+    b
+}
+
+fn word(all: Vec<str>, i: u64) -> captions.transcript.Word {
+    captions.transcript.Word { text: all[i].clone(), t0: i.to_i64() * 350, t1: i.to_i64() * 350 + 300 }
+}
+
+/// Plays `text` to a session as the listener would: live revisions every few words, a final one
+/// every `piece` words that starts again from the piece before.
+fn play(mut s: Session, text: str, piece: u64) {
+    let all: Vec<str> = text.split(" ")
+    let start: u64 = 0
+    let prev: u64 = 0
+    while start < all.len() {
+        let end = std.num.min(start + piece, all.len())
+        let k = start + 1
+        while k < end {
+            let _ = s.hear(start.to_i64() * 350, Vec.from_fn(k - start, { i => word(all, start + i) }), prev.to_i64() * 350)
+            k += 3
+        }
+        let _ = s.hear(prev.to_i64() * 350, Vec.from_fn(end - prev, { i => word(all, prev + i) }), start.to_i64() * 350)
+        prev = start
+        start = end
+    }
+}
+
+test "a service played live lists each passage once and puts right what was misheard" {
+    provide { std.sys.Host } {
+        let b = bible()?
+        for piece in [9u64, 23, 41] {
+            let s = Session.new(b.clone())
+            play(mut s, SERMON, piece)
+            let got = s.verses.map({ c => s.label(c) })
+            assert got == ["John 3:16", "Isaiah 40:31", "Philippians 4:6-7"]
+            assert s.verses.all({ c => c.read })
+            let text = s.transcript.to_text()
+            assert text.contains("those who wait on the Lord") && text.contains("Nebuchadnezzar")
+            assert text.contains("gave His only begotten Son, that whoever believes")
+            assert text.contains("turn with me to John 3:16. For God") && text.contains("Turn to Philippians 4:6-7. Be anxious")
+        }
+    }
+}
+
+test "a passage is on show before it has been read to the end, and typed references work" {
+    provide { std.sys.Host } {
+        let s = Session.new(bible()?)
+        let words: Vec<captions.transcript.Word> = []
+        for w in "All we like sheep have gone astray; we have turned, every".split(" ") {
+            let t = words.len().to_i64() * 350
+            words.push(captions.transcript.Word { text: w.clone(), t0: t, t1: t + 300 })
+        }
+        assert s.hear(0, move words, 0)
+        assert s.label(s.verses[0]) == "Isaiah 53:6"
+        let .Some(c) = s.lookup("1 cor 13:4-7") else { assert false; return }
+        assert s.label(c) == "1 Corinthians 13:4-7"
+        assert s.lookup("hello") is .None
+    }
+}
+
+test "words heard before the Bibles were ready are kept, and their verses found" {
+    provide { std.sys.Host } {
+        let early = Session {}
+        play(mut early, SERMON, 23)
+        assert early.verses.is_empty()
+        let words = early.transcript.words.len()
+        let s = Session.new(bible()?)
+        s.take_over(mut early)
+        assert s.transcript.words.len() == words
+        assert s.verses.map({ c => s.label(c) }) == ["John 3:16", "Isaiah 40:31", "Philippians 4:6-7"]
+    }
+}
+
+/// Reads `text` a few words at a time, as live captions arrive, and lists each verse that was
+/// highlighted on the way.
+fn highlighted(mut s: Session, text: str) -> str {
+    let all: Vec<str> = text.split(" ")
+    let out = ""
+    let last = ""
+    let piece: u64 = 24
+    let start: u64 = 0
+    while start < all.len() {
+        let end = std.num.min(start + piece, all.len())
+        let k = start + 2
+        while k < end + 2 {
+            let z = std.num.min(k, end)
+            let _ = s.hear(start.to_i64() * 350, Vec.from_fn(z - start, { i => word(all, start + i) }), start.to_i64() * 350)
+            if !s.verses.is_empty() {
+                let r = s.bible.ref_at(s.verses[s.verses.len() - 1].now)
+                let now = "${r.chapter}:${r.verse}"
+                if now != last { if !out.is_empty() { out.push(" ") }; out.push(now); last = move now }
+            }
+            k += 2
+        }
+        start = end
+    }
+    out
+}
+
+const J16: str = "For God so loved the world that he gave his only begotten Son, that whoever believes in him should not perish but have everlasting life."
+const J17: str = "For God did not send his Son into the world to condemn the world, but that the world through him might be saved."
+const J18: str = "He who believes in him is not condemned, but he who does not believe is condemned already."
+
+test "the highlight follows the reader on, back, and through a repeat" {
+    provide { std.sys.Host } {
+        let b = bible()?
+        let on = Session.new(b.clone())
+        assert highlighted(mut on, "Turn to John three sixteen. $J16 $J17 $J18") == "3:16 3:17 3:18"
+        assert on.verses.map({ c => on.label(c) }) == ["John 3:16-18"]
+
+        // The same verse twice stays put; a verse read again brings the highlight back.
+        let twice = Session.new(b.clone())
+        assert highlighted(mut twice, "Turn to John three sixteen. $J16 Listen to that once more. $J16") == "3:16"
+        let back = Session.new(b.clone())
+        assert highlighted(mut back, "Turn to John three sixteen. $J16 $J17 Let us hear that first verse again. $J16 $J17") == "3:16 3:17 3:16 3:17"
+        assert back.verses.map({ c => back.label(c) }) == ["John 3:16-17"]
+
+        // The verse before the one that was named.
+        let before = Session.new(b.clone())
+        assert highlighted(mut before, "Turn to John three seventeen. $J17 $J16") == "3:17 3:16"
+        // A verse named on the way.
+        let named = Session.new(b.clone())
+        assert highlighted(mut named, "Turn to John three sixteen. $J16 And now look at verse eighteen. $J18") == "3:16 3:18"
+    }
+}
+
+test "talking about a verse leaves the highlight on it" {
+    provide { std.sys.Host } {
+        let s = Session.new(bible()?)
+        let talk = "Now I want you to notice something about that sentence. It does not begin with us, it begins with God. He is the one who gives, and it is not because we were good people. When I was a young man I thought that God was angry with me, and I did not want to come into the church. My mother said to me, you have to come and see for yourself. And so I came, and he was there, and I have never been the same. That is what this verse is about, and it is for every one of you here today."
+        assert highlighted(mut s, "Turn to John three sixteen. $J16 $talk") == "3:16"
+        assert s.verses.map({ c => s.label(c) }) == ["John 3:16"]
+    }
+}
+
+test "a verse misheard as a scene opens at once, and is put right when it is read" {
+    provide { std.sys.Host } {
+        let b = bible()?
+        let read = "There are also many other things which Jesus did, which if they would all be written, I suppose that even the world itself would not have room for the books."
+        let s = Session.new(b.clone())
+        play(mut s, "Good evening. Last scene in John 21. It is a wonderful ending.", 23)
+        assert s.verses.map({ c => s.label(c) }) == ["John 21:25"]
+        // It may really have been a scene, so the words stay until the verse is read.
+        assert s.transcript.to_text().contains("Last scene in John 21.")
+        for (piece, heard) in [(9u64, "scene"), (23, "scene"), (9, "seen"), (23, "seen")] {
+            let r = Session.new(b.clone())
+            play(mut r, "Good evening. Last $heard in John twenty one. $read", piece)
+            assert r.verses.map({ c => r.label(c) }) == ["John 21:25"]
+            assert r.transcript.to_text().contains("Good evening. Last verse in John 21. There are also")
+        }
+    }
+}
+
+/// The verses marked as read in the newest passage, such as "16 17 [18]", with the one being read
+/// in brackets.
+fn marked(s: Session) -> str {
+    let c = s.verses[s.verses.len() - 1]
+    let read = s.read_in(c)
+    let out: Vec<str> = []
+    for i in c.first..=c.last {
+        if !read[i - c.first] { continue }
+        let n = s.bible.ref_at(i).verse
+        out.push(if i == c.now { "[$n]" } else { "$n" })
+    }
+    std.text.join(out, " ")
+}
+
+test "every verse that was read stays marked" {
+    provide { std.sys.Host } {
+        let b = bible()?
+        let v16 = "From his fullness we all received grace upon grace."
+        let v17 = "For the law was given through Moses. Grace and truth were realized through Jesus Christ."
+        let v18 = "No one has seen God at any time. The one and only Son, who is in the bosom of the Father, has declared him."
+        let talk = "Now let us stop there for a moment, because this is the heart of the whole chapter and we often hurry past it."
+        for piece in [9u64, 23, 41] {
+            for (text, want) in [
+                // Named but not read yet.
+                ("Open your Bibles at John one, verses sixteen to eighteen.", "[16]"),
+                ("Open your Bibles at John one, verses sixteen to eighteen. $v16", "[16]"),
+                ("John one verse sixteen. $v16 $v17", "16 [17]"),
+                ("John one verse sixteen. $v16 $v17 $v18", "16 17 [18]"),
+                ("John one verse sixteen. $v16 $v17 $v18 $talk", "16 17 [18]"),
+                // Going back leaves the others marked.
+                ("John one verse sixteen. $v16 $v17 $v18 $talk $v17", "16 [17] 18"),
+                // Verses of two or three words.
+                ("First Thessalonians five, verse sixteen. Always rejoice. Pray without ceasing. In everything give thanks, for this is the will of God in Christ Jesus toward you.", "16 17 [18]"),
+            ] {
+                let s = Session.new(b.clone())
+                play(mut s, text, piece)
+                assert marked(s) == want
+            }
+        }
+        // A whole psalm is one passage, however long.
+        let whole = ""
+        for n in 1..=22u64 { whole.push(" ${b.verse_text(2, b.index_of(captions.bible.Ref { book: 18, chapter: 103, verse: n }) ?? 0)}") }
+        let s = Session.new(b.clone())
+        play(mut s, "Psalm one hundred and three, verse one.$whole", 23)
+        assert s.verses.map({ c => s.label(c) }) == ["Psalm 103:1-22"]
+        assert marked(s) == "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 [22]"
+    }
+}
+
+/// Two people in turn: what each says, who says it, and nothing else between them than a breath.
+fn talk(mut s: Session, lines: Vec<(u64, str)>) {
+    let at: i64 = 0
+    for l in lines {
+        let words: Vec<captions.transcript.Word> = []
+        let from = at
+        for w in l.1.split(" ") { words.push(captions.transcript.Word { text: w.clone(), t0: at, t1: at + 280 }); at += 300 }
+        let _ = s.hear(from, move words, from)
+        s.set_turns(from, [captions.transcript.Turn { speaker: l.0, t0: from, t1: at }])
+        at += 400
+    }
+}
+
+fn interpreted() -> Vec<(u64, str)> {
+    [
+        // As the speech model wrote it down: a language it does not know becomes nonsense, partly in
+        // English words, and a language it knows comes out as itself.
+        (1, "Go on, share the mirror, or be commenting."), (2, "Good morning, dear friends, and welcome to the meeting.")
+        (1, "Hoy quiero hablar de algo que ha significado mucho para mí."), (2, "Today I want to talk about something that has meant a lot to me.")
+        (1, "Laos les summoned from Johannes Evangelium, Kapitel 3, Vers 16."), (2, "Let us read together from the Gospel of John, chapter 3, verse 16.")
+        (1, "Denn also hat Gott die Welt geliebt, dass er seinen eingeborenen Sohn gab."), (2, "For God so loved the world, that he gave his only begotten Son.")
+        (1, "Nach der Versammlung gibt es Kaffee und Kuchen unten in der Cafeteria."), (2, "After the meeting there will be coffee and cake downstairs in the cafeteria.")
+        (1, "Der Herr segne dich und behüte dich.")
+    ]
+}
+
+test "with an interpreter only the English is shown, and the rest can be brought back" {
+    provide { std.sys.Host } {
+        let s = Session.new(bible()?)
+        s.set_english_only(true)
+        talk(mut s, interpreted())
+        let text = s.transcript.to_text()
+        for w in ["mirror", "quiero", "Evangelium", "Gott", "Kuchen", "Herr"] { assert !text.contains(w) }
+        assert text.contains("Good morning, dear friends, and welcome to the meeting. Today I want")
+        assert text.contains("John 3:16. For God so loved") && text.contains("coffee and cake downstairs in the cafeteria.")
+        assert s.verses.map({ c => s.label(c) }) == ["John 3:16"]
+        // The last words were in the other language: the English is still to come.
+        assert s.skipping()
+        // The interpreter's sentences run on, although each waited for the other language.
+        assert s.transcript.paragraphs.len() == 1
+
+        s.set_english_only(false)
+        assert s.transcript.to_text().contains("Denn also hat Gott") && s.transcript.to_text().contains("downstairs") && !s.skipping()
+        s.set_english_only(true)
+        assert s.transcript.to_text() == text
+    }
+}
+
+test "what nobody is known to have said yet does not count against the last known voice" {
+    provide { std.sys.Host } {
+        let s = Session.new(bible()?)
+        s.set_english_only(true)
+        talk(mut s, [(1, "When I was young, I thought that I had to manage everything on my own.")])
+        let text = s.transcript.to_text()
+        // Phones recognise a voice half a minute late: these words have none yet.
+        let at: i64 = 8000
+        let words: Vec<captions.transcript.Word> = []
+        for l in interpreted() {
+            if l.0 != 1 { continue }
+            for w in l.1.split(" ") { words.push(captions.transcript.Word { text: w.clone(), t0: at, t1: at + 280 }); at += 300 }
+        }
+        let _ = s.hear(8000, move words, 8000)
+        assert s.transcript.to_text().contains("I had to manage everything on my own.") && text.contains("When I was young")
+        assert s.transcript.to_text().contains("When I was young") && s.skipping()
+    }
+}
+
+test "two people whose voices are taken for one: the English still stays" {
+    provide { std.sys.Host } {
+        let s = Session.new(bible()?)
+        s.set_english_only(true)
+        talk(mut s, interpreted().map({ l => (1, l.1.clone()) }))
+        let text = s.transcript.to_text()
+        for w in ["quiero", "Evangelium", "Gott", "Kuchen", "Herr"] { assert !text.contains(w) }
+        for w in ["welcome to the meeting.", "Today I want to talk about something", "Let us read together from the Gospel of John 3:16. For God so loved", "After the meeting there will be coffee and cake downstairs"] { assert text.contains(w) }
+        assert s.verses.map({ c => s.label(c) }) == ["John 3:16"]
+    }
+}
+
+test "someone who only speaks English loses nothing, whatever the setting" {
+    provide { std.sys.Host } {
+        let b = bible()?
+        for piece in [9u64, 41] {
+            let (on, off) = (Session.new(b.clone()), Session.new(b.clone()))
+            on.set_english_only(true)
+            play(mut on, SERMON, piece)
+            play(mut off, SERMON, piece)
+            assert on.transcript.to_text() == off.transcript.to_text() && on.verses == off.verses
+        }
+    }
+}
+
+test "revised words in another language take back what was shown" {
+    provide { std.sys.Host } {
+        let s = Session.new(bible()?)
+        s.set_english_only(true)
+        talk(mut s, [(1, "Good morning and welcome to the meeting."), (2, "For the men")])
+        assert s.transcript.to_text().contains("For the men")
+        let words: Vec<captions.transcript.Word> = []
+        for w in "Für die Männer und Frauen gibt es heute Kaffee.".split(" ") { let t = 2500 + words.len().to_i64() * 300; words.push(captions.transcript.Word { text: w.clone(), t0: t, t1: t + 280 }) }
+        let _ = s.hear(2400, move words, 2400)
+        assert s.transcript.to_text().trim() == "Good morning and welcome to the meeting."
+        // Nothing left at all.
+        let _ = s.hear(0, [], 0)
+        assert s.transcript.is_empty()
+    }
+}
+
+test "with an interpreter into Norwegian only the Norwegian is shown" {
+    provide { std.sys.Host } {
+        let s = captions.session.load(["assets/bibles"], .Norwegian, .Norwegian)
+        s.set_english_only(true)
+        talk(mut s, [
+            (1, "Good evening everyone, it is a great joy to be here with you tonight."), (2, "God kveld alle sammen, det er en stor glede å være her hos dere i kveld.")
+            (1, "Let us read together from the gospel of John Chapter 3, vers 16."), (2, "La oss lese sammen fra Johannes evangelium kapittel 3, vers 16.")
+            (1, "For God so loved the world, that he gave his only begotten son."), (2, "For så har Gud elsket verden at han ga sin sønn, den enbårne.")
+            (1, "gutten abd, Lie freunde, es eine grose freude heiter mein Vater uns tie den morgen Aus der Biebel for gelesen.")
+        ])
+        assert s.transcript.to_text().trim() == "God kveld alle sammen, det er en stor glede å være her hos dere i kveld. La oss lese sammen fra Johannes 3,16. For så har Gud elsket verden at han ga sin sønn, den enbårne."
+        assert s.verses.map({ c => s.label(c) }) == ["Johannes 3,16"] && s.skipping()
+
+        // Ordinary talk, with names and today's words, loses nothing.
+        let t = captions.session.load(["assets/bibles"], .Norwegian, .Norwegian)
+        t.set_english_only(true)
+        let said = "En løveflokk oppfører seg mye på samme måte som en ulve- eller hundeflokk. Ifølge japansk atombyrå er radioaktiv jod blitt identifisert ved anlegget. Vanligvis hører du alltid lyden av turister og selgere her."
+        talk(mut t, [(1, said.clone())])
+        assert t.transcript.to_text().trim() == said
+    }
+}
+
+test "changing the language leaves what was said before as it was" {
+    provide { std.sys.Host } {
+        let s = captions.session.load(["assets/bibles"], .English, .English)
+        s.set_english_only(true)
+        talk(mut s, [(1, "Good morning, dear friends, and welcome to the meeting."), (2, "Hoy quiero hablar de algo que ha significado mucho para mí.")])
+        s.transcript.speak(.Norwegian, 9000)
+        let next = captions.session.load(["assets/bibles"], .Norwegian, .English)
+        next.take_over(mut s)
+        next.transcript.show(.English, false)
+        let words: Vec<captions.transcript.Word> = []
+        for w in "Jeg har tenkt mye på det som står i dette verset.".split(" ") { let t = 9100 + words.len().to_i64() * 300; words.push(captions.transcript.Word { text: w.clone(), t0: t, t1: t + 280 }) }
+        let _ = next.hear(9100, move words, 9100)
+        let text = "Good morning, dear friends, and welcome to the meeting.\n\nJeg har tenkt mye på det som står i dette verset."
+        assert next.transcript.to_text().trim() == text
+        next.set_english_only(false)
+        next.set_english_only(true)
+        assert next.transcript.to_text().trim() == text
+    }
+}
+
+test "a passage is found through a book named earlier, and in the next chapter" {
+    provide { std.sys.Host } {
+        let b = bible()?
+        for piece in [5u64, 9, 23, 41] {
+            // John is open, and Luke is who they mean. However the words arrive, it stays Luke.
+            let s = Session.new(b.clone())
+            play(mut s, "Turn to John three sixteen. $J16 And this was no surprise to anyone who knew the Scriptures, and we can see what Luke said about it in the second chapter, verse 3, that all went to be enrolled, everyone to his own city. I have often wondered what my grandfather would have made of that, because he never liked to travel.", piece)
+            assert s.verses.map({ c => s.label(c) }) == ["John 3:16", "Luke 2:3"]
+
+            // Counted once, however often the words are heard again.
+            let n = Session.new(b.clone())
+            play(mut n, "Turn to John three sixteen. $J16 That is the gospel in one line, and in the next chapter we read, if you look down to verse 24, that God is a spirit. We need to hear that again and again in our day, because we forget it so easily. And in the next chapter, verse 24, there is a promise for you.", piece)
+            assert n.verses.map({ c => n.label(c) }) == ["John 3:16", "John 4:24", "John 5:24"]
+        }
+        // A passage recognised by its words opens its chapter too.
+        let r = Session.new(b.clone())
+        play(mut r, "Good morning. $J16 And in the next chapter, verse 24, we read that God is a spirit.", 23)
+        assert r.verses.map({ c => r.label(c) }) == ["John 3:16", "John 4:24"]
+        // Read with no verse named: found after a few words, though a longer verse came just before.
+        let q = Session.new(b.clone())
+        play(mut q, "$J16 And in the next chapter we read, God is a Spirit, and they that worship him must", 60)
+        assert q.verses.map({ c => q.label(c) }) == ["John 3:16", "John 4:24"]
+    }
+}
+
+/// What the card says.
+fn card(s: Session) -> str { if s.current() is .Some(x) { s.label(x.0) } else { "" } }
+
+test "the card turns to the beginning, the end or the next chapter before a verse is named" {
+    provide { std.sys.Host } {
+        let no = captions.session.load(["assets/bibles"], .Norwegian, .Norwegian)
+        for piece in [5u64, 9, 23] {
+            let s = Session.new(no.bible.clone())
+            play(mut s, "Vi kan lese fra begynnelsen i Lukas 5. Der var det mange mennesker.", piece)
+            assert card(s) == "Lukas 5,1"
+            let t = Session.new(no.bible.clone())
+            play(mut t, "Vi leser Lukas 5, vers 3. Vi kan lese videre i følgende kapittel. Der var det mange mennesker.", piece)
+            assert card(t) == "Lukas 6,1"
+            // Known by when "følgende kapittel." was said, so a pause in the sharing can hold it back.
+            let (from, to) = if t.current() is .Some(x) { (x.0.t0, x.0.t1) } else { (0i64, 0i64) }
+            assert from == 11 * 350 && to == 12 * 350 + 300
+            // The verse shown before is one of the earlier ones, and the turn itself is not.
+            assert t.verses.map({ c => t.label(c) }) == ["Lukas 5,3"]
+            let r = Session.new(no.bible.clone())
+            play(mut r, "Vi leser Lukas 5, vers 3. Det er fantastisk å lese i slutten av Romerbrevet angående dette.", piece)
+            assert card(r) == "Romerne 16,27"
+            let u = Session.new(no.bible.clone())
+            play(mut u, "Vi leser Lukas 5, vers 3. Det er fantastisk å lese i slutten av Romerbrevet angående dette. Der står det i vers 6.", piece)
+            assert card(u) == "Romerne 16,6"
+            assert u.verses.map({ c => u.label(c) }) == ["Lukas 5,3", "Romerne 16,6"]
+        }
+    }
+}

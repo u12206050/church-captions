@@ -1,0 +1,52 @@
+/// How often a verse is recognised from its first words in a translation the index has not seen,
+/// which is what a reader of the NKJV or NIV looks like to the app.
+namespace captions.bible
+
+priv fn next(mut seed: u64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed / 65536
+}
+
+@derive(Copy)
+struct Recall { found: u64 = 0, wrong: u64 = 0, tried: u64 = 0 }
+
+/// Reads `n` random verses of the third translation aloud, `say` words at a time, dropping about one
+/// word in `noise`, to an index built from the other two.
+priv fn measure(say: u64, noise: u64, n: u64) -> Recall needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let b = Bible {}
+    for t in ["KJV", "BSB"] { let _ = b.add(t, std.sys.Fs.read_text("assets/bibles/$t.txt")?) }
+    b.finish()
+    let unseen = Bible {}
+    let _ = unseen.add("WEB", std.sys.Fs.read_text("assets/bibles/WEB.txt")?)
+    let r = Recall {}
+    let seed: u64 = 7
+    while r.tried < n {
+        let v = (next(mut seed) * 32768 + next(mut seed)) % unseen.len()
+        let words = captions.words.tokens(unseen.verse_text(0, v))
+        if words.len() < 8 { continue }
+        let heard: Vec<captions.words.Token> = []
+        for i in 0..std.num.min(say, words.len()) {
+            if noise > 0 && next(mut seed) % noise == 0 { continue }
+            heard.push(words[i].clone())
+        }
+        r.tried += 1
+        if b.find(b.encode(heard), .None) is .Some(m) {
+            let want = unseen.ref_at(v)
+            let got = b.ref_at(m.first)
+            let near = got.book == want.book && got.chapter == want.chapter && got.verse + 1 >= want.verse && got.verse <= want.verse + 1
+            if near { r.found += 1 } else { r.wrong += 1 }
+        }
+    }
+    r
+}
+
+test "most verses are recognised within a line, and very few are mistaken" {
+    provide { std.sys.Host } {
+        let clean = measure(12, 0, 600)?
+        let noisy = measure(18, 8, 600)?
+        dbg("first 12 words: ${clean.found} right, ${clean.wrong} wrong of ${clean.tried}")
+        dbg("first 18 words, 1 in 8 lost: ${noisy.found} right, ${noisy.wrong} wrong of ${noisy.tried}")
+        assert clean.found * 100 >= clean.tried * 60 && clean.wrong * 100 <= clean.tried * 3
+        assert noisy.found * 100 >= noisy.tried * 65 && noisy.wrong * 100 <= noisy.tried * 3
+    }
+}

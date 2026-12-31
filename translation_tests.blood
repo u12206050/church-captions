@@ -1,0 +1,110 @@
+namespace captions.transcript
+
+fn hear_words(mut t: Transcript, from: i64, text: str, keep_open: i64) {
+    let words: Vec<Word> = []
+    let at = from
+    for w in text.split(" ") { words.push(Word { text: w.clone(), t0: at, t1: at + 250 }); at += 300 }
+    let _ = t.hear(from, move words, keep_open)
+}
+
+/// Translates everything there is to translate, by putting it in capitals.
+fn work(mut t: Transcript, live: bool) -> u64 {
+    let n: u64 = 0
+    while n < 50 {
+        let j = match t.to_translate(live) { .Some(j) => Job { t0: j.t0, source: j.source.clone(), from: j.from, to: j.to }, .None => break }
+        t.translated_to(j, j.source.upper())
+        n += 1
+    }
+    n
+}
+
+fn norwegian() -> Transcript {
+    let t = Transcript {}
+    t.speak(.Norwegian, 0)
+    t.show(.English, true)
+    t
+}
+
+test "what is said is shown translated, sentence by sentence" {
+    let t = norwegian()
+    hear_words(mut t, 0, "Dette er en. Dette er to. Og dette", 0)
+    assert t.paragraphs[0].text == "…"
+    // The words still coming wait for their turn.
+    t.settled = 6
+    assert work(mut t, false) == 2
+    assert t.paragraphs[0].text == "DETTE ER EN. DETTE ER TO."
+    assert work(mut t, true) == 1
+    assert t.paragraphs[0].text == "DETTE ER EN. DETTE ER TO. OG DETTE"
+    assert t.to_translate(true) is .None
+}
+
+test "a revised sentence keeps its old translation until the new one is there" {
+    let t = norwegian()
+    hear_words(mut t, 0, "Han kom hit.", 0)
+    let _ = work(mut t, true)
+    // Heard again, a little earlier than before.
+    hear_words(mut t, -40, "Han kom hjem.", 0)
+    assert t.paragraphs[0].text == "HAN KOM HIT."
+    assert work(mut t, true) == 1
+    assert t.paragraphs[0].text == "HAN KOM HJEM."
+    // The same words at a slightly different time need no new translation.
+    hear_words(mut t, -90, "Han kom hjem.", 0)
+    assert work(mut t, true) == 0
+    assert t.paragraphs[0].text == "HAN KOM HJEM."
+}
+
+test "a language can change halfway" {
+    let t = norwegian()
+    hear_words(mut t, 0, "Vi skal be.", 0)
+    let _ = work(mut t, true)
+    t.speak(.English, 2000)
+    hear_words(mut t, 2100, "Let us pray.", 0)
+    assert t.paragraphs.len() == 2
+    assert t.paragraphs[0].text == "VI SKAL BE." && t.paragraphs[1].text == "Let us pray."
+    assert work(mut t, true) == 0
+    // Now the other one is the foreign language; the first needs nothing.
+    t.show(.Norwegian, true)
+    assert t.paragraphs[0].text == "Vi skal be." && t.paragraphs[1].text == "…"
+    assert work(mut t, true) == 1
+    assert t.paragraphs[1].text == "LET US PRAY."
+    // And back again without translating anything twice.
+    t.show(.English, true)
+    assert t.paragraphs[0].text == "VI SKAL BE." && work(mut t, true) == 0
+}
+
+test "without a translator what was said is shown, and a saved text has both" {
+    let t = norwegian()
+    hear_words(mut t, 0, "Vi skal be.", 0)
+    let _ = work(mut t, true)
+    assert t.to_text() == "VI SKAL BE.\n[Vi skal be.]\n\n"
+    t.show(.English, false)
+    assert t.paragraphs[0].text == "Vi skal be." && t.to_translate(true) is .None
+    assert t.to_text() == "Vi skal be.\n\n"
+}
+
+test "words and numbers in the other language are the Bible's" {
+    provide { std.sys.Host } {
+        let s = captions.session.load(["assets/bibles"], .Norwegian, .English)
+        let words: Vec<Word> = []
+        let at: i64 = 0
+        for w in "Slå opp i Salme 51 vers 3. Vær mig nådig, Gud, efter din miskunnhet, utslett mine overtredelser".split(" ") { words.push(Word { text: w.clone(), t0: at, t1: at + 250 }); at += 300 }
+        let _ = s.hear(0, move words, 0)
+        // In English the heading of the psalm is not counted.
+        assert s.verses.len() == 1
+        let c = s.verses[0]
+        assert s.label(c) == "Psalm 51:1"
+        assert s.transcript.text_from(0, s.transcript.words.len()).starts_with("Slå opp i Salme 51,3.")
+        let job: str = if s.transcript.to_translate(true) is .Some(j) { j.source.clone() } else { "" }
+        let first = s.transcript.source(0, 6)
+        assert first == "Slå opp i Psalm 51:1."
+        assert !job.is_empty()
+        let lines = s.lines(c, 0, 1)
+        assert lines[0].number == "1" && lines[0].now && lines[0].read && lines[0].text.contains("Have mercy upon me, O God")
+        assert s.lookup("salme 51,3") == s.lookup("psalm 51:1")
+        // The other way round, and with another Bible to show.
+        let back = captions.session.load(["assets/bibles"], .English, .Norwegian)
+        back.take_over(mut s)
+        assert back.label(back.verses[0]) == "Salme 51,3"
+        assert back.lines(back.verses[0], 0, 0)[0].text.starts_with("Vær mig nådig")
+    }
+}

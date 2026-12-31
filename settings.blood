@@ -1,0 +1,87 @@
+/// What the user chose, kept in a small text file of `key value` lines.
+namespace captions.settings
+
+@derive(Copy, Eq, Show)
+pub enum Layout { Latest, Paragraphs, FullPage }
+
+@derive(Copy, Eq, Show)
+pub enum Colours { Dark, Light, WhiteOnBlack, YellowOnBlack }
+
+/// Where verses appear: beside the text, inside it, or nowhere.
+@derive(Copy, Eq, Show)
+pub enum Verses { Side, Inside, Off }
+
+pub struct Settings {
+    pub layout: Layout = Layout.Paragraphs
+    pub colours: Colours = Colours.Dark
+    pub verses: Verses = Verses.Side
+    /// Step on the size scale, see `SIZES`.
+    pub size: u64 = 4
+    pub bold: bool = false
+    /// Sentences on show in the "Latest" layout.
+    pub sentences: u64 = 3
+    pub speakers: bool = true
+    /// Leave out what is said in other languages, for a service with an interpreter.
+    pub english_only: bool = false
+    pub translation: str = "KJV"
+    /// The Bible shown in Norwegian.
+    pub bibel: str = "NB1930"
+    pub spoken: captions.language.Language = captions.language.Language.English
+    pub shown: captions.language.Language = captions.language.Language.English
+    pub source: i32 = 0
+    /// The chosen microphone's name; "" is whatever the computer uses.
+    pub device: str = ""
+    /// The last part of the link for sharing, "" until it is first used.
+    pub room: str = ""
+}
+
+/// Text sizes in points for the paragraphs layout. The others scale from these.
+pub const SIZES: [f32; 12] = [14.0, 17.0, 20.0, 24.0, 28.0, 33.0, 39.0, 46.0, 54.0, 64.0, 76.0, 90.0]
+
+pub fn Settings.points(s: Settings) -> f32 {
+    let base = SIZES[std.num.min(s.size, 11)]
+    match s.layout { .Latest => base * 1.6, .Paragraphs => base, .FullPage => base * 0.72 }
+}
+
+pub fn Settings.to_text(s: Settings) -> str {
+    let layout = match s.layout { .Latest => "latest", .Paragraphs => "paragraphs", .FullPage => "full" }
+    let colours = match s.colours { .Dark => "dark", .Light => "light", .WhiteOnBlack => "white", .YellowOnBlack => "yellow" }
+    let verses = match s.verses { .Side => "side", .Inside => "inside", .Off => "off" }
+    "layout $layout\ncolours $colours\nverses $verses\nsize ${s.size}\nbold ${s.bold}\nsentences ${s.sentences}\nspeakers ${s.speakers}\nenglish ${s.english_only}\ntranslation ${s.translation}\nbibel ${s.bibel}\nspoken ${s.spoken.code()}\nshown ${s.shown.code()}\nsource ${s.source}\ndevice ${s.device}\nroom ${s.room}\n"
+}
+
+/// Reads settings back. Unknown or damaged lines keep their defaults.
+pub fn parse(text: str) -> Settings {
+    let s = Settings {}
+    for line in text.split("\n") {
+        let at = line.find(" ") ?? 0
+        if at == 0 { continue }
+        let value = line[at + 1..line.len()].trim().clone()
+        match line[0..at].clone() {
+            "layout" => s.layout = match value { "latest" => .Latest, "full" => .FullPage, _ => .Paragraphs }
+            "colours" => s.colours = match value { "light" => .Light, "white" => .WhiteOnBlack, "yellow" => .YellowOnBlack, _ => .Dark }
+            "verses" => s.verses = match value { "inside" => .Inside, "off" => .Off, _ => .Side }
+            "size" => s.size = std.num.min(std.num.parse_u64(value) ?? 4, 11)
+            "bold" => s.bold = value == "true"
+            "sentences" => s.sentences = std.num.clamp(std.num.parse_u64(value) ?? 3, 1, 8)
+            "speakers" => s.speakers = value != "false"
+            "english" => s.english_only = value == "true"
+            "translation" => s.translation = move value
+            "bibel" => s.bibel = move value
+            "spoken" => s.spoken = captions.language.from_code(value) ?? .English
+            "shown" => s.shown = captions.language.from_code(value) ?? .English
+            "source" => s.source = if value == "1" { 1 } else { 0 }
+            "device" => s.device = move value
+            "room" => s.room = if value.len() == 10 { value.clone() } else { "" }
+            _ => {}
+        }
+    }
+    s
+}
+
+test "settings survive a round trip and damage" {
+    let s = Settings { layout: .Latest, colours: .YellowOnBlack, verses: .Off, size: 9, bold: true, sentences: 5, speakers: false, english_only: true, translation: "NKJV", bibel: "BGO", spoken: .Norwegian, shown: .English, source: 1, device: "USB Audio Device", room: "abcdefghjk" }
+    let back = parse(s.to_text())
+    assert back.to_text() == s.to_text()
+    assert parse("size 999\nsentences x\nrubbish\n\ncolours blue").to_text() == Settings { size: 11 }.to_text()
+}

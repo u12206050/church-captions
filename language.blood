@@ -1,0 +1,297 @@
+/// The languages the app can listen to and show, and telling them apart by their sound, so that a
+/// service with an interpreter shows only one of them.
+namespace captions.language
+
+@derive(Copy, Eq, Show)
+pub enum Language { English, Norwegian }
+
+/// As it stands in the settings, and in commands from a phone.
+pub fn Language.code(l: Language) -> str { match l { .English => "en", .Norwegian => "no" } }
+
+/// What its own speakers call it.
+pub fn Language.name(l: Language) -> str { match l { .English => "English", .Norwegian => "Norsk" } }
+
+/// A phrase of the app in this language.
+pub fn Language.say(l: Language, english: str, norwegian: str) -> str {
+    match l { .English => english.clone(), .Norwegian => norwegian.clone() }
+}
+
+pub fn Language.other(l: Language) -> Language { match l { .English => .Norwegian, .Norwegian => .English } }
+
+pub fn from_code(code: str) -> Option<Language> {
+    match code { "en" => .Some(.English), "no" | "nb" | "nn" => .Some(.Norwegian), _ => .None }
+}
+
+/// "the English": what is left when the rest is left out, called so in the language of the app.
+pub fn Language.called(l: Language, by: Language) -> str {
+    match l {
+        .English => by.say("the English", "det engelske")
+        .Norwegian => by.say("the Norwegian", "det norske")
+    }
+}
+
+/// The commonest words of a language, without those that are also common in the languages around it.
+const ENGLISH: [str; 40] = [
+    "the", "and", "to", "of", "that", "you", "he", "she", "it", "they", "my", "your", "his", "our", "us", "him",
+    "them", "this", "with", "from", "have", "were", "are", "not", "but", "what", "which", "when", "there",
+    "would", "who", "how", "could", "about", "been", "their", "as", "shall", "because", "if",
+]
+const NORWEGIAN: [str; 135] = [
+    "og", "det", "på", "som", "jeg", "ikke", "å", "av", "til", "med", "hun", "har", "seg", "så", "vil", "skal",
+    "når", "eller", "oss", "meg", "deg", "ble", "hva", "være", "også", "fra", "hvor", "alle", "etter", "dette",
+    "noe", "bare", "hvis", "mye", "blir", "ham", "dere", "sitt", "sine", "mitt", "ditt", "dine", "vår", "vårt",
+    "våre", "hennes", "deres", "denne", "disse", "nå", "inn", "ved", "mellom", "uten", "før", "siden", "mens",
+    "fordi", "sånn", "veldig", "litt", "mest", "mange", "noen", "ingen", "ingenting", "aldri", "alltid",
+    "igjen", "ennå", "vel", "kanskje", "derfor", "hvem", "hvordan", "hvorfor", "hvilken", "hvilket", "hvilke",
+    "hver", "hvert", "enn", "må", "måtte", "skulle", "ville", "kunne", "burde", "bør", "får", "fikk", "går",
+    "gikk", "kommer", "sier", "sa", "gjør", "gjorde", "gjort", "visste", "tror", "trodde", "blitt", "vært",
+    "hadde", "hatt", "står", "tar", "tok", "gir", "ga", "sagt", "gå", "gjennom", "sammen", "andre", "annen",
+    "annet", "første", "år", "ganger", "nei", "bli", "få", "gi", "komme", "mennesker", "menneske", "livet",
+    "guds", "jesus", "kristus", "herren", "ånd", "ånden",
+]
+/// Norwegian words that other languages have as well, and common words of those languages.
+const SHARED: [str; 70] = [
+    "all", "alt", "am", "an", "at", "da", "dag", "de", "dem", "den", "der", "dig", "din", "dit", "en", "er",
+    "et", "far", "fine", "for", "gang", "gift", "god", "gud", "han", "hans", "hat", "her", "hit", "i", "in",
+    "ja", "jo", "kan", "kom", "la", "man", "men", "mer", "min", "mine", "mot", "ned", "no", "nok", "nun", "om",
+    "opp", "over", "se", "selv", "ser", "si", "sin", "slik", "so", "store", "ta", "tid", "time", "to", "under",
+    "up", "ut", "var", "vet", "vi", "was", "will", "year",
+]
+const FOREIGN: [str; 136] = [
+    "aber", "about", "al", "als", "and", "are", "as", "au", "auch", "auf", "aus", "aux", "avec", "be",
+    "because", "been", "bei", "but", "ce", "cette", "como", "con", "could", "dans", "das", "del", "des", "die",
+    "do", "du", "durch", "ein", "eine", "el", "elle", "es", "est", "from", "für", "haben", "hat", "have", "he",
+    "him", "his", "how", "ich", "if", "ihr", "il", "im", "is", "ist", "it", "je", "kein", "las", "le", "les",
+    "lo", "los", "ma", "mais", "me", "mein", "mi", "mit", "mon", "muy", "my", "más", "nach", "ne", "nicht",
+    "no", "noch", "nos", "not", "nous", "nur", "oder", "of", "our", "par", "para", "pas", "pero", "plus", "por",
+    "pour", "que", "qui", "ses", "shall", "she", "sich", "sie", "son", "su", "sur", "that", "the", "their",
+    "them", "there", "they", "this", "to", "tu", "un", "una", "und", "une", "uns", "us", "von", "vous", "war",
+    "was", "we", "wenn", "were", "what", "when", "which", "who", "wie", "will", "wir", "with", "would", "y",
+    "yo", "you", "your", "zu",
+]
+
+fn among(list: [str], w: str) -> bool {
+    for x in list { if x == w { return true } }
+    false
+}
+
+fn is_common(l: Language, w: str) -> bool { if l is .English { among(ENGLISH, w) } else { among(NORWEGIAN, w) } }
+
+/// Whether a stretch of speech came out in the language chosen. The speech model writes a stretch down in one
+/// language, so counting the commonest words is enough.
+pub fn is_in(l: Language, words: Vec<captions.transcript.Word>) -> bool {
+    let common = words.count({ w => is_common(l, captions.words.plain(w.text, l)) })
+    common > 0 && common * 6 >= words.len()
+}
+
+/// Words for a place in the Bible, which the Bible itself does not use.
+const PLACES: [str; 7] = ["chapter", "chapters", "verse", "verses", "kapittel", "vers", "versene"]
+
+/// How much a word speaks for the language chosen (above 0) or against it. A nonsense sentence can be
+/// made of its words, which is what the speech model writes for a language it does not know, so what
+/// counts most is whether the Bibles have the word beside its neighbour.
+const PAIRED: f32 = 1.0
+const HALF_PAIRED: f32 = 0.7
+const ALONE: f32 = -0.7
+const UNKNOWN_WORD: f32 = -1.8
+/// How far everything else a voice says counts for each of its words, and at most how much.
+const VOICE: f32 = 0.15
+const VOICE_MOST: f32 = 1.0
+const FADING: f32 = 0.98
+/// What a stretch in one language must add up to, and come to for each word, to be clear; and how
+/// soon a voice with clear stretches in both is no longer trusted.
+const CLEAR: f32 = 8.0
+const CLEAR_CHOSEN: f32 = 0.75
+const CLEAR_OTHER: f32 = -1.1
+const MIXED: f32 = 8.0
+/// The same for Norwegian, whose words are weighed in another way.
+const NO_CLEAR: f32 = 4.0
+const NO_CHOSEN: f32 = 0.35
+const NO_OTHER: f32 = -0.6
+/// What a change of language costs in the middle of a sentence, and how much less after a pause, at
+/// the end of a sentence, and where the voice changes.
+const CHANGE: f32 = 4.0
+const AT_PAUSE: f32 = 1.0
+const AT_STOP: f32 = 1.0
+const AT_VOICE: f32 = 2.5
+
+/// Which of `words` from `from` on are in another language. `before` says it of the word before.
+pub fn others(b: captions.bible.Bible, words: Vec<captions.transcript.Word>, from: u64, turns: Vec<captions.transcript.Turn>, before: bool) -> Vec<bool> {
+    let n = words.len() - from
+    if n == 0 || b.is_empty() { return Vec.filled(n, false) }
+    let own = weigh(b, words, from)
+    let who = voices(words, from, turns)
+
+    // What each voice said before a word, and after it.
+    let sums: Vec<f32> = own.clone()
+    for back in [false, true] {
+        let heard: [f32; 16] = [0.0; 16]
+        for k in 0..n {
+            let i = if back { n - 1 - k } else { k }
+            let v = who[i]
+            if v == 0 { continue }
+            sums[i] += heard[v] * FADING
+            heard[v] = heard[v] * FADING + own[i]
+        }
+    }
+
+    // By the words alone at first. That shows which voices can be trusted to be one person.
+    let trust = trusted(b.lang, own, who, sequence(words, from, own, who, before))
+    for i in 0..n {
+        if who[i] > 0 { own[i] += std.num.clamp(sums[i] * VOICE, -VOICE_MOST * trust[who[i]], VOICE_MOST) }
+    }
+    sequence(words, from, own, who, before)
+}
+
+/// How far what a voice said before counts, from 0 to 1. Two people with voices alike are taken for
+/// one, who then speaks clearly in both languages: the one would be left out for what the other says.
+fn trusted(l: Language, own: Vec<f32>, who: Vec<u64>, other: Vec<bool>) -> [f32; 16] {
+    let (clear, least, most) = if l is .English { (CLEAR, CLEAR_CHOSEN, CLEAR_OTHER) } else { (NO_CLEAR, NO_CHOSEN, NO_OTHER) }
+    let chosen: [f32; 16] = [0.0; 16]
+    let rest: [f32; 16] = [0.0; 16]
+    let start: u64 = 0
+    let sum: f32 = 0.0
+    for i in 0..own.len() {
+        sum += own[i]
+        if i + 1 < own.len() && who[i + 1] == who[i] && other[i + 1] == other[i] { continue }
+        let mean = sum / (i + 1 - start).to_f32()
+        if sum >= clear && mean >= least { chosen[who[i]] += sum }
+        if sum <= -clear && mean <= most { rest[who[i]] -= sum }
+        start = i + 1
+        sum = 0.0
+    }
+    let out: [f32; 16] = [1.0; 16]
+    for v in 0..16 {
+        let all = chosen[v] + rest[v]
+        if all > 0.0 { out[v] = std.num.clamp(1.0 - MIXED * std.num.min(chosen[v], rest[v]) / all, 0.0, 1.0) }
+    }
+    out
+}
+
+/// The likeliest sequence of languages, given what each word says and what a change costs: whether
+/// each word is in another language.
+fn sequence(words: Vec<captions.transcript.Word>, from: u64, says: Vec<f32>, who: Vec<u64>, before: bool) -> Vec<bool> {
+    let n = says.len()
+    let (chosen, other): (f32, f32) = if before { (-1.0, 0.0) } else { (0.0, -1.0) }
+    let stays: Vec<(bool, bool)> = []
+    for i in 0..n {
+        let cost = CHANGE
+        let k = from + i
+        if k > 0 {
+            if words[k].t0 - words[k - 1].t1 > 300 { cost -= AT_PAUSE }
+            if captions.transcript.ends_sentence(words[k - 1].text) { cost -= AT_STOP }
+            if i > 0 && who[i] != who[i - 1] { cost -= AT_VOICE }
+        }
+        cost = std.num.max(cost, 0.5)
+        let x = says[i]
+        stays.push((chosen >= other - cost, other >= chosen - cost))
+        let c = std.num.max(chosen, other - cost) + x
+        other = std.num.max(other, chosen - cost) - x
+        chosen = c
+    }
+    let out: Vec<bool> = Vec.filled(n, false)
+    let now = other > chosen
+    for k in 0..n {
+        let i = n - 1 - k
+        out[i] = now
+        if !(if now { stays[i].1 } else { stays[i].0 }) { now = !now }
+    }
+    out
+}
+
+/// The same for Norwegian, by the word alone. There is one Norwegian Bible, an old one, which knows
+/// too few of today's words side by side; and the Norwegian speech model writes other languages down
+/// more or less as they are.
+fn norwegian(w: str) -> f32 {
+    if w.is_empty() || captions.words.is_digit(w.byte(0)) { 0.0 }
+    else if among(NORWEGIAN, w) || among(PLACES, w) { 1.2 }
+    else if among(SHARED, w) { 0.0 }
+    else if among(FOREIGN, w) { -1.8 }
+    else if w.contains("å") || w.contains("ø") || w.contains("æ") { 1.0 }
+    else { -0.35 }
+}
+
+/// "Chapter 3" or "verses 16".
+fn is_reference(w: str, next: str) -> bool {
+    match captions.words.plain(w) {
+        "chapter" | "chapters" | "verse" | "verses" => {
+            let n = captions.words.plain(next)
+            !n.is_empty() && captions.words.is_digit(n.byte(0))
+        }
+        _ => false
+    }
+}
+
+/// What each word says for itself.
+fn weigh(b: captions.bible.Bible, words: Vec<captions.transcript.Word>, from: u64) -> Vec<f32> {
+    if b.lang is .Norwegian { return Vec.from_fn(words.len() - from, { i => norwegian(captions.words.plain(words[from + i].text, .Norwegian)) }) }
+    let n = words.len() - from
+    let ids: Vec<Vec<u32>> = []
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let text = words[from + i].text
+        let plain = captions.words.plain(text, b.lang)
+        if plain.is_empty() && text.len() > 0 && text.byte(0) < 128 { ids.push([]); out.push(0.0); continue }
+        // Numbers are written the same in every language.
+        if !plain.is_empty() && captions.words.is_digit(plain.byte(0)) { ids.push([]); out.push(0.0); continue }
+        let id = b.encode(captions.words.tokens(text, b.lang))
+        let known = (!id.is_empty() && id.all({ x => b.is_word(x) })) || among(PLACES, plain)
+        out.push(if known { ALONE } else { UNKNOWN_WORD })
+        ids.push(move id)
+    }
+    let after = Vec.from_fn(n, { i =>
+        i + 1 < n && ids[i].len() == 1 && ids[i + 1].len() == 1
+            && words[from + i + 1].t0 - words[from + i].t1 < 1500 && b.has_pair(ids[i][0], ids[i + 1][0])
+    })
+    for i in 0..n {
+        let first = i > 0 && after[i - 1]
+        if first && after[i] { out[i] = PAIRED } else if first || after[i] { out[i] = HALF_PAIRED }
+        // "Chapter 3, verse 16" says as little as its numbers: the Bibles do not have the words side by side.
+        if i + 1 < n && is_reference(words[from + i].text, words[from + i + 1].text) { out[i] = std.num.max(out[i], 0.0) }
+    }
+    out
+}
+
+/// Whose voice each word is in. An interpreter talks into the end of what the speaker says, so the
+/// voice that began last counts.
+fn voices(words: Vec<captions.transcript.Word>, from: u64, turns: Vec<captions.transcript.Turn>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let first: u64 = 0
+    // Voices are recognised a little late. Until then nobody is known to have said a word.
+    let known: i64 = 0
+    for x in turns { known = std.num.max(known, x.t1) }
+    for i in from..words.len() {
+        let w = words[i]
+        while first < turns.len() && turns[first].t1 < w.t0 - 60000 { first += 1 }
+        let (best, half): (u64, bool) = (0, false)
+        let most: i64 = 0
+        for k in first..turns.len() {
+            let x = turns[k]
+            if x.t0 > w.t1 { break }
+            let over = std.num.min(x.t1, w.t1) - std.num.max(x.t0, w.t0)
+            if over <= 0 { continue }
+            // Turns are in the order they began.
+            if over * 2 >= w.t1 - w.t0 { best = x.speaker; half = true }
+            else if !half && over > most { most = over; best = x.speaker }
+        }
+        out.push(if best > 0 { std.num.min(best, 15) } else if out.is_empty() || w.t0 >= known { 0 } else { out[out.len() - 1] })
+    }
+    out
+}
+
+fn said(l: Language, text: str) -> bool {
+    let words: Vec<captions.transcript.Word> = []
+    for w in text.split(" ") { words.push(captions.transcript.Word { text: w.clone(), t0: 0, t1: 0 }) }
+    is_in(l, words)
+}
+
+test "English is told from other languages, however it was pronounced" {
+    assert said(.English, "I worked hard, I went to church every Sunday, but I was not happy.")
+    assert said(.English, "For God so loveth the world, tate gave his only begotten Son")
+    assert !said(.English, "Ich habe hart gearbeitet, ich ging jeden Sonntag in die Kirche, aber ich war nicht glücklich.")
+    assert !said(.English, "Una noche mi padre me llamó y me preguntó cómo me iba.")
+    assert !said(.English, "Yayo but harp, yayeke shirkin barsan dog, man ya very kilikele.")
+    assert said(.Norwegian, "Jeg har tenkt mye på det som står i dette verset.")
+    assert !said(.Norwegian, "I have thought a lot about what it says in this verse.")
+    assert !said(.English, "Jeg har tenkt mye på det som står i dette verset.")
+}
