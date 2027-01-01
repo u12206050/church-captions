@@ -22,8 +22,8 @@ tar -xzf "$data/cloudflared-macos.tar.gz" -C "$app/Helpers" cloudflared
 # Every speech model on this Mac goes along, so the app can be copied to another Mac as it is. -c takes no extra room.
 cp -c "$data"/models/*.gguf "$app/Resources/models/"
 cp assets/bibles/*.txt "$app/Resources/bibles/"
-cp assets/viewer.html "$app/Resources/"
-cp LICENCES.md assets/cloudflared-licence.txt "$app/Resources/licences/"
+cp assets/viewer.html assets/subtitles.html "$app/Resources/"
+cp LICENSE.md PAID-LICENCE.md LICENCES.md assets/cloudflared-licence.txt "$app/Resources/licences/"
 [ -d "$engine/licenses" ] && cp -R "$engine/licenses" "$app/Resources/licences/engine"
 cat > "$app/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>

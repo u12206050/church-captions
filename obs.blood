@@ -1,0 +1,139 @@
+/// Closed captions for a stream that OBS sends, by OBS' own WebSocket server. OBS puts them inside the
+/// video, so viewers can turn them on and off, and services such as YouTube and Nimble pass them on.
+namespace captions.obs
+
+/// `Refused`: the password is wrong. `Old`: OBS speaks another version of the protocol.
+@derive(Copy, Eq, Show)
+pub enum State { Off, Connecting, Up, Lost, Refused, Old }
+
+/// Where OBS listens unless somebody changed it.
+pub const USUAL: str = "localhost:4455"
+
+/// A line stays this long when nothing follows it.
+const STAYS: u64 = 7000
+/// A try takes this long at most, and the next one comes after this.
+const TRY: u64 = 5000
+
+pub struct Obs {
+    /// "localhost:4455", or "" while closed captions are off.
+    pub at: str = ""
+    pub password: str = ""
+    pub state: State = State.Off
+    /// OBS is sending a stream, which is when it takes captions.
+    pub streaming: bool = false
+    /// The line on show, "" when there is none, and since when.
+    last: str = ""
+    since: u64 = 0
+    since_try: u64 = 0
+}
+
+/// Splits "192.168.1.20:4455". A port on its own is not enough, and without one it is 4455.
+pub fn place(text: str) -> Option<(str, i32)> {
+    let at = text.trim()
+    let colon = at.find(":") ?? at.len()
+    let host = at[0..colon].clone()
+    let port: u64 = if colon == at.len() { 4455 } else { std.num.parse_u64(at[colon + 1..at.len()]) ?? 0 }
+    if host == "127.0.0.1" { host = "localhost" }
+    let parts = host.split(".")
+    let numbers = parts.len() == 4 && !parts.any({ p => p.is_empty() || p.len() > 3 || (std.num.parse_u64(p) ?? 256) > 255 })
+    if (host == "localhost" || numbers) && port > 0 && port < 65536 { .Some((move host, port.to_i32())) } else { .None }
+}
+
+/// Proves to OBS that we know the password without sending it.
+fn answer(password: str, salt: str, challenge: str) -> str {
+    let secret = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str("$password$salt")), .Standard)
+    std.enc.base64_str(std.crypto.sha256(std.bytes.of_str("$secret$challenge")), .Standard)
+}
+
+/// The text after `"name":"` in a message of OBS, which writes nothing in these that needs unpacking.
+fn text_of(message: str, name: str) -> str {
+    let key = "\"$name\":\""
+    let from = (message.find(key) ?? { return "" }) + key.len()
+    let rest = message[from..message.len()]
+    rest[0..rest.find("\"") ?? 0].clone()
+}
+
+/// What closed captions can show. They know å and ø but not æ, and plain quotation marks take less room.
+pub fn simple(text: str) -> str {
+    let out = text.clone()
+    for (a, b) in [("æ", "ae"), ("Æ", "Ae"), ("…", "..."), ("–", "-"), ("—", "-"), ("’", "'"), ("‘", "'"), ("“", "\""), ("”", "\""), ("«", "\""), ("»", "\"")] { out = out.replace(a, b) }
+    out
+}
+
+/// What to do about a message from OBS: the answer to send, "" for none.
+pub fn Obs.heard(mut o: Obs, m: str) -> str {
+    if m.contains("\"op\":0") {
+        let challenge = text_of(m, "challenge")
+        let proof = if challenge.is_empty() { "" } else { ",\"authentication\":${std.json.encode(answer(o.password, text_of(m, "salt"), challenge))}" }
+        // 64: whether the stream begins or ends.
+        return "{\"op\":1,\"d\":{\"rpcVersion\":1,\"eventSubscriptions\":64$proof}}"
+    }
+    if m.contains("\"op\":2") {
+        o.state = .Up
+        return "{\"op\":6,\"d\":{\"requestType\":\"GetStreamStatus\",\"requestId\":\"status\"}}"
+    }
+    if m.contains("\"StreamStateChanged\"") || m.contains("\"requestId\":\"status\"") { o.streaming = m.contains("\"outputActive\":true") }
+    ""
+}
+
+/// The words on show: the line before, and the new one under it.
+priv fn Obs.words(o: Obs, line: str, now: u64) -> str {
+    let two = "${o.last}\n$line"
+    // OBS takes 128 bytes.
+    if o.last.is_empty() || now - o.since > STAYS || two.len() > 128 { line.clone() } else { two }
+}
+
+priv fn caption(text: str) -> str { "{\"op\":6,\"d\":{\"requestType\":\"SendStreamCaption\",\"requestId\":\"caption\",\"requestData\":{\"captionText\":${std.json.encode(text)}}}}" }
+
+pub fn Obs.show(mut o: Obs, line: str, now: u64) needs { captions.link.Net } {
+    let line = simple(line)
+    if o.state is .Up && o.streaming { let _ = captions.link.Net.obs_send(caption(o.words(line, now))) }
+    o.last = line
+    o.since = now
+}
+
+/// Connects anew, with whatever `at` and `password` are now.
+pub fn Obs.connect(mut o: Obs, now: u64) needs { captions.link.Net } {
+    captions.link.Net.obs_close()
+    o.streaming = false
+    let .Some((host, port)) = place(o.at) else { o.state = .Off; return }
+    captions.link.Net.obs_open(host, port)
+    // While it tries again and again, it stays "no answer".
+    if !(o.state is .Lost) { o.state = .Connecting }
+    o.since_try = now
+}
+
+pub fn Obs.stop(mut o: Obs) needs { captions.link.Net } {
+    if o.state is .Off { return }
+    if o.state is .Up && o.streaming { let _ = captions.link.Net.obs_send(caption("")) }
+    captions.link.Net.obs_close()
+    o.state = .Off
+    o.streaming = false
+    o.last = ""
+}
+
+/// Looks after the connection. Call it often.
+pub fn Obs.tick(mut o: Obs, now: u64) needs { captions.link.Net } {
+    if o.state is .Off || o.state is .Refused || o.state is .Old { return }
+    let raw: [u8; 4096] = [0; 4096]
+    let _ = captions.link.Net.obs_state()
+    loop {
+        let n = captions.link.Net.obs_next(mut raw)
+        if n < 0 { break }
+        let reply = o.heard(raw[0..n.to_u64()].to_str() ?? "")
+        if !reply.is_empty() { let _ = captions.link.Net.obs_send(reply) }
+    }
+    match captions.link.Net.obs_state() {
+        2 => {}
+        1 => {}
+        4009 => { o.state = .Refused; o.streaming = false; return }
+        4010 => { o.state = .Old; o.streaming = false; return }
+        _ => { o.state = .Lost; o.streaming = false }
+    }
+    if !(o.state is .Up) && now - o.since_try > TRY { o.connect(now) }
+    // The words go when nobody has spoken for a while.
+    if !o.last.is_empty() && now - o.since > STAYS {
+        o.last = ""
+        if o.state is .Up && o.streaming { let _ = captions.link.Net.obs_send(caption("")) }
+    }
+}

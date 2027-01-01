@@ -1,0 +1,130 @@
+/// Cuts what is said into subtitles for video: short lines that are never taken back. The text on
+/// screen may still change while a sentence is being heard, but a line in a video stream cannot, so a
+/// word waits here until it has settled.
+namespace captions.subtitles
+
+/// One line of a subtitle. Times are in milliseconds on the transcript's clock.
+pub struct Line {
+    pub id: u64
+    pub t0: i64
+    pub t1: i64
+    pub text: str
+}
+
+/// Letters in a line: what closed captions have room for.
+pub const WIDE: u64 = 32
+/// A word goes out when it has stayed the same this long, and this many words came after it.
+const STILL: u64 = 700
+const AFTER: u64 = 2
+/// The last words before a pause have none after them. They go out after this long.
+const PAUSE: u64 = 1200
+/// A line with a sentence that ends early goes out if it has this many letters.
+const SHORT: u64 = 14
+/// Nobody waits longer than this for the first word of a line.
+const ENOUGH: u64 = 4000
+
+/// How far a word can move when it is heard again.
+const MOVED: i64 = 2500
+
+struct Seen { text: str, since: u64 }
+
+pub struct Cutter {
+    /// Everything up to here has gone out.
+    at: i64 = std.i64.MIN
+    seen: Vec<Seen> = []
+    /// The last two words that went out, unless they were translated, and when the last one began.
+    said: Vec<str> = []
+    began: i64 = 0
+    count: u64 = 0
+}
+
+/// The transcript was cleared, and its clock starts again.
+pub fn Cutter.forget(mut c: Cutter) { c.at = std.i64.MIN; c.seen = []; c.said = [] }
+
+/// Leaves out everything up to `at`.
+pub fn Cutter.skip(mut c: Cutter, at: i64) { c.at = std.num.max(c.at, at); c.seen = []; c.said = [] }
+
+/// Takes in how things are at `now`, and gives the lines that are ready. Words that began at a moment
+/// that is `hidden` are left out.
+pub fn Cutter.cut(mut c: Cutter, t: captions.transcript.Transcript, now: u64, hidden: |i64| -> bool) -> Vec<Line> {
+    c.find_place(t)
+    let bits = t.bits_after(c.at, hidden)
+    // How long each has stayed as it is.
+    for i in 0..bits.len() {
+        if i < c.seen.len() && c.seen[i].text == bits[i].text { continue }
+        c.seen.truncate(i)
+        c.seen.push(Seen { text: bits[i].text.clone(), since: now })
+    }
+    c.seen.truncate(bits.len())
+    let ready: u64 = 0
+    while ready < bits.len() {
+        let still = now - c.seen[ready].since
+        if !(bits[ready].firm || (still >= STILL && ready + AFTER < bits.len()) || still >= PAUSE) { break }
+        ready += 1
+    }
+    let out: Vec<Line> = []
+    let from: u64 = 0
+    while from < ready {
+        let text = ""
+        let i = from
+        let full = false
+        while i < ready {
+            let more = std.text.char_count(text) + std.text.char_count(bits[i].text) + 1
+            if i > from && more > WIDE { full = true; break }
+            if i > from { text.push(" ") }
+            text.push(bits[i].text)
+            i += 1
+            if bits[i - 1].ends && std.text.char_count(text) >= SHORT { full = true; break }
+        }
+        // Or there is nothing to wait for: the next word would not fit, or nothing comes.
+        // A stray word waits longer, since the computer may only be a little behind.
+        let stray = !bits[i - 1].ends && std.text.char_count(text) < SHORT
+        let paused = i == bits.len() && now - c.seen[i - 1].since >= if stray { 2 * PAUSE } else { PAUSE }
+        let tight = i < bits.len() && std.text.char_count(text) + std.text.char_count(bits[i].text) + 1 > WIDE
+        if !(full || paused || tight || now - c.seen[from].since >= ENOUGH) { break }
+        c.at = bits[i - 1].t1
+        c.began = bits[i - 1].t0
+        c.said = if bits[i - 1].translated { [] } else { [if i - from > 1 { bits[i - 2].text.clone() } else { "" }, bits[i - 1].text.clone()] }
+        out.push(Line { id: c.count, t0: bits[from].t0, t1: bits[i - 1].t1, text: move text })
+        c.count += 1
+        from = i
+    }
+    c.seen = c.seen.slice(from, c.seen.len())
+    out
+}
+
+/// Finds the last word that went out again. When a stretch is heard once more its words can get other
+/// times, and by its time alone a word would come twice or not at all.
+priv fn Cutter.find_place(mut c: Cutter, t: captions.transcript.Transcript) {
+    if c.said.is_empty() { return }
+    let best: i64 = std.i64.MAX
+    let i = t.words.len()
+    while i > 0 {
+        i -= 1
+        let w = t.words[i]
+        if w.t0 < c.began - MOVED { break }
+        if w.hidden || w.t0 > c.began + MOVED || !same(if w.written.is_empty() { w.text } else { w.written }, c.said[1]) { continue }
+        let away = if w.t0 > c.began { w.t0 - c.began } else { c.began - w.t0 }
+        // The word before it tells one "holy" from the next.
+        if i == 0 || !same(t.words[i - 1].text, c.said[0]) { away += MOVED }
+        if away >= best { continue }
+        best = away
+        let last = i
+        while last + 1 < t.words.len() && t.words[last + 1].hidden { last += 1 }
+        c.at = t.words[last].t1
+    }
+}
+
+priv fn same(a: str, b: str) -> bool { captions.words.plain(a) == captions.words.plain(b) }
+
+/// Seconds with two decimals, as JSON writes them.
+priv fn seconds(ms: i64) -> str {
+    let (sign, n) = if ms < 0 { ("-", (0 - ms) / 10) } else { ("", ms / 10) }
+    let rest = n % 100
+    "$sign${n / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// A line as other programs read it.
+pub fn Line.to_json(l: Line) -> str {
+    "{\"id\":${l.id},\"start\":${seconds(l.t0)},\"end\":${seconds(l.t1)},\"text\":${std.json.encode(l.text)}}"
+}

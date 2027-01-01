@@ -47,8 +47,11 @@ pub fn show(mut a: captions.app.App) {
         "display" => a.sheet = .Display
         "save" => a.sheet = .Transcript
         "share" => a.sheet = .Share
+        "video" => { a.sheet = .Video; a.orders.push(.Video { on: true }) }
+        "obs" => { a.sheet = .Video; a.obs_asking = true; a.obs_place = captions.obs.USUAL }
+        "way" => a.sheet = .Video
         "code" => { a.sheet = .Share; a.coding = true }
-        "name" => a.naming = captions.app.Naming { open: true, speaker: 3, paragraph: a.session.transcript.paragraphs.len() - 2 }
+        "name" => a.naming = captions.app.Naming { open: true, speaker: 3, paragraph: a.session.text().paragraphs.len() - 2 }
         _ => {}
     }
 }

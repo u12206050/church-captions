@@ -470,7 +470,7 @@ fn live(mut s: State, events: std.sync.Channel<Event>) needs { captions.engine.N
     let got = s.decode(from_sample, end)
     s.cost = captions.engine.Native.now_ms() - now
     let .Some(words) = move got else { return }
-    words.retain({ w => (w.t0 + w.t1) / 2 >= ms(s.seg.start) })
+    words = within(move words, ms(s.seg.start))
     if s.interpreted && !captions.language.is_in(s.spoken, words) {
         // Has the interpreter begun, after the last pause?
         let at: i64 = -1
@@ -489,6 +489,23 @@ fn live(mut s: State, events: std.sync.Channel<Event>) needs { captions.engine.N
     if words.len() > 1 && s.seg.voiced == s.looked && words[words.len() - 1].t1 >= ms(end) - 120 { words.truncate(words.len() - 1) }
     let from = ms(s.seg.start)
     let _ = events.try_send(.Heard { from, words: move words, keep_open: if s.prev_end >= 0 { ms(s.prev_start) } else { from }, done: false })
+}
+
+/// The words of a stretch that began at `from`. The first can begin a little before it. It would then stay
+/// when the stretch is heard again, and stand there twice.
+fn within(move words: Vec<captions.transcript.Word>, from: i64) -> Vec<captions.transcript.Word> {
+    words.retain({ w => (w.t0 + w.t1) / 2 >= from })
+    if !words.is_empty() && words[0].t0 < from { words[0].t0 = from }
+    move words
+}
+
+test "a word on the edge of a stretch is replaced when it is heard again" {
+    let t = captions.transcript.Transcript {}
+    for _ in 0..3 {
+        let words: Vec<captions.transcript.Word> = [captions.transcript.Word { text: "five.", t0: 3700, t1: 4000 }, captions.transcript.Word { text: "And", t0: 6240, t1: 6600 }]
+        let _ = t.hear(6292, within(move words, 6292), 6292)
+    }
+    assert t.text_from(0, t.words.len()) == "And"
 }
 
 /// Final text for a stretch that has ended, decoded together with the one before it.

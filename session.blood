@@ -36,6 +36,8 @@ priv fn Doubt.settled_by(d: Doubt, c: Citation) -> bool {
 
 pub struct Session {
     pub transcript: captions.transcript.Transcript = captions.transcript.Transcript {}
+    /// The calmer text, for those who want the words to wait.
+    steady: captions.steady.Steady = captions.steady.Steady {}
     /// In the language that is spoken. Every verse below is a place in this one.
     pub bible: captions.bible.Bible = captions.bible.Bible {}
     /// In the language on screen, when that is another. It is only read from, not searched.
@@ -105,6 +107,8 @@ pub fn load(dirs: Vec<str>, spoken: captions.language.Language = .English, shown
 pub fn Session.take_over(mut s: Session, mut old: Session) {
     let shown = s.transcript.shown
     std.mem.swap(mut s.transcript, mut old.transcript)
+    std.mem.swap(mut s.steady, mut old.steady)
+    s.steady.hurry()
     std.mem.swap(mut s.heard, mut old.heard)
     std.mem.swap(mut s.other, mut old.other)
     s.keep_open = old.keep_open
@@ -187,6 +191,7 @@ pub fn Session.lines(s: Session, c: Citation, translation: u64, more: u64) -> Ve
 
 pub fn Session.clear(mut s: Session) {
     s.transcript.clear()
+    s.steady.begin(s.steady.hold, s.transcript)
     s.verses = []
     s.opened = []
     s.marks = []
@@ -216,12 +221,37 @@ pub fn Session.set_turns(mut s: Session, from: i64, turns: Vec<captions.transcri
 pub fn Session.set_english_only(mut s: Session, on: bool) {
     if on == s.english_only { return }
     s.english_only = on
+    s.choose_language(on)
+    s.steady.begin(s.steady.hold, s.transcript)
+}
+
+priv fn Session.choose_language(mut s: Session, on: bool) {
     // What was said while another language was chosen stays as it is.
     let at = s.begun()
     if on { let _ = s.sift(at, std.i64.MAX); return }
     let words: Vec<captions.transcript.Word> = []
     for i in at..s.heard.len() { s.other[i] = false; words.push(s.heard[i].clone()) }
     let _ = s.write_down(if at == 0 { std.i64.MIN } else { s.transcript.language_since() }, move words)
+}
+
+/// The text on screen, which is not the transcript while words are held back.
+pub fn Session.text(s: Session) -> view captions.transcript.Transcript {
+    if s.steady.hold == 0 { s.transcript } else { s.steady.text }
+}
+
+/// Holds words back for `wait` milliseconds, until they have settled. 0 shows them at once.
+pub fn Session.set_wait(mut s: Session, wait: u64) { if wait != s.steady.hold { s.steady.begin(wait, s.transcript) } }
+
+/// Shows the words that have waited long enough. True when the text on screen changed. Call it often.
+pub fn Session.settle(mut s: Session, now: u64) -> bool { s.steady.follow(s.transcript, now) }
+
+/// Gives paragraph `i` on screen to a person by name.
+pub fn Session.reassign(mut s: Session, i: u64, name: str) {
+    let t = s.text()
+    if i >= t.paragraphs.len() { return }
+    let (t0, t1) = (t.words[t.paragraphs[i].from].t0, t.words[t.paragraphs[i].to - 1].t0)
+    s.transcript.hand_over(t0, t1, name)
+    s.steady.hurry()
 }
 
 /// Whether the latest words were left out.

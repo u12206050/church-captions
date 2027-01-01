@@ -1,0 +1,170 @@
+/// The calmer text: words that wait, and then stay as they are.
+namespace captions.steady_tests
+
+fn words(text: str, from: i64) -> Vec<captions.transcript.Word> {
+    let at = from
+    let out: Vec<captions.transcript.Word> = []
+    for w in text.split(" ") { out.push(captions.transcript.Word { text: w.clone(), t0: at, t1: at + 280 }); at += 300 }
+    out
+}
+
+fn session() -> captions.session.Session {
+    let s = captions.session.Session.new(captions.bible.Bible {})
+    s.set_wait(2000)
+    s
+}
+
+fn shown(s: captions.session.Session) -> str { std.text.join(s.text().paragraphs.map({ p => p.text.clone() }), " / ") }
+
+test "words come after the wait, and do not change with every new guess" {
+    let s = session()
+    let _ = s.hear(0, words("Good morning deer", 0), 0)
+    assert !s.settle(1000) && shown(s) == ""
+    let _ = s.hear(0, words("Good morning, dear friends and", 0), 0)
+    assert !s.settle(2000) && shown(s) == ""
+    // What had been heard two seconds ago, in the words of now.
+    assert s.settle(3000) && shown(s) == "Good morning, dear"
+    let _ = s.hear(0, words("Good morning dear friends, and welcome", 0), 0)
+    assert s.settle(4000) && shown(s) == "Good morning, dear friends, and"
+    assert !s.settle(4500)
+    assert s.settle(6500) && shown(s) == "Good morning, dear friends, and welcome"
+    // The transcript itself has every guess at once.
+    assert s.transcript.paragraphs[0].text == "Good morning dear friends, and welcome"
+}
+
+test "a mistake on screen is put right once, when it is certain" {
+    let s = session()
+    let _ = s.hear(0, words("Then he said to the man there we go now", 0), 0)
+    let _ = s.settle(0)
+    assert s.settle(2000) && shown(s) == "Then he said to the man there we go now"
+    let _ = s.hear(0, words("Then he said to them men there we go now my friends", 0), 0)
+    assert !s.settle(2100)
+    assert s.settle(5000) && shown(s) == "Then he said to the man there we go now my friends"
+    // Now more speech cannot change it.
+    let _ = s.hear(0, words("Then he said to them, men, there we go now, my friends.", 0), 100000)
+    assert !s.settle(6000) || !shown(s).contains("them")
+    assert s.settle(10100) && shown(s) == "Then he said to them, men, there we go now my friends."
+    assert !s.settle(20000)
+}
+
+test "what comes and goes is not shown coming and going" {
+    let s = session()
+    let _ = s.hear(0, words("Welcome to the meeting. Let us begin with a song.", 0), 100000)
+    // What more speech cannot change does not wait.
+    assert s.settle(0)
+    let all = shown(s)
+    for k in 0..20u64 {
+        let _ = s.hear(0, words(if k % 2 == 0 { "Let us begin with a song." } else { "Welcome to the meeting. Let us begin with a song." }, if k % 2 == 0 { 1200 } else { 0 }), 100000)
+        assert !s.settle(3000 + k * 900) && shown(s) == all
+    }
+    let _ = s.hear(0, words("Let us begin with a song.", 1200), 100000)
+    let _ = s.settle(30000)
+    assert s.settle(34000) && shown(s) == "Let us begin with a song."
+}
+
+test "a verse is written together as soon as it is named" {
+    provide { std.sys.Host } {
+        let b = captions.bible.Bible {}
+        assert b.add("KJV", std.sys.Fs.read_text("assets/bibles/KJV.txt")?)
+        b.finish()
+        let s = captions.session.Session.new(move b)
+        s.set_wait(1000)
+        let _ = s.hear(0, words("Turn with me to John chapter three", 0), 0)
+        let _ = s.settle(0)
+        assert s.settle(1000) && shown(s) == "Turn with me to John 3"
+        let _ = s.hear(0, words("Turn with me to John chapter three verse sixteen", 0), 0)
+        let _ = s.settle(1100)
+        assert s.settle(2100) && shown(s) == "Turn with me to John 3:16"
+    }
+}
+
+test "turning it on or off, and starting again" {
+    let s = session()
+    s.set_wait(0)
+    let _ = s.hear(0, words("Good morning.", 0), 0)
+    assert shown(s) == "Good morning." && !s.settle(10)
+    // What is on screen already stays there.
+    s.set_wait(4000)
+    assert shown(s) == "Good morning."
+    let _ = s.hear(600, words("And welcome.", 600), 0)
+    assert !s.settle(1000) && shown(s) == "Good morning."
+    s.set_wait(0)
+    assert shown(s) == "Good morning. And welcome."
+    s.set_wait(4000)
+    s.clear()
+    assert shown(s) == "" && s.text().words.is_empty()
+    let _ = s.hear(0, words("A new day.", 0), 0)
+    assert !s.settle(50000) && shown(s) == ""
+    assert s.settle(54000) && shown(s) == "A new day."
+}
+
+test "a name given by hand shows at once" {
+    let s = session()
+    let _ = s.hear(0, words("Good morning. We begin.", 0), 100000)
+    let _ = s.hear(9000, words("Thank you. It is good to be here.", 9000), 100000)
+    let _ = s.settle(0)
+    let _ = s.settle(2000)
+    assert s.text().paragraphs.len() == 2
+    s.reassign(1, "Anna")
+    assert s.settle(2010) && s.text().name(s.text().paragraphs[1].speaker) == "Anna"
+    assert s.text().paragraphs[1].text == "Thank you. It is good to be here."
+    s.transcript.rename(s.text().paragraphs[1].speaker, "Eva")
+    assert s.settle(2020) && s.text().name(s.text().paragraphs[1].speaker) == "Eva"
+}
+
+test "a translation comes a sentence at a time" {
+    let s = session()
+    s.transcript.speak(.Norwegian, 0)
+    s.transcript.show(.English, true)
+    let _ = s.hear(0, words("God morgen alle", 0), 0)
+    let .Some(first) = s.transcript.to_translate(true) else { assert false; return }
+    s.transcript.translated_to(first, "Good morning all")
+    let _ = s.settle(0)
+    let _ = s.settle(3000)
+    assert shown(s) == ""
+    let _ = s.hear(0, words("God morgen alle sammen.", 0), 0)
+    let .Some(j) = s.transcript.to_translate(true) else { assert false; return }
+    s.transcript.translated_to(j, "Good morning, everyone.")
+    let _ = s.settle(3100)
+    assert s.settle(5200) && shown(s) == "Good morning, everyone."
+    let _ = s.hear(0, words("God morgen alle sammen. Og velkommen", 0), 0)
+    let _ = s.settle(5300)
+    assert !s.settle(9000) && shown(s) == "Good morning, everyone."
+}
+
+/// Numbers that look like chance, the same ones every time.
+fn chance(mut seed: u64, below: u64) -> u64 { seed = (seed * 1103515245 + 12345) % 2147483648; seed / 65536 % below }
+
+test "however the words are heard, every one of them is there in the end, once" {
+    let list = "and the holy lord said to him go now for I am with you always amen holy so it is".split(" ").map({ w => w.clone() })
+    for run in 1..=40u64 {
+        let seed = run * 7919
+        let s = session()
+        let now: u64 = 0
+        let from: i64 = 0
+        let before: i64 = 0
+        let truth: Vec<str> = []
+        for _ in 0..6 {
+            // A stretch of speech, heard again and again with other mistakes each time, and then for good.
+            let said: Vec<str> = []
+            for _ in 0..3 + chance(mut seed, 12) { said.push(list[chance(mut seed, list.len())].clone()) }
+            for k in 1..=said.len() {
+                let guess: Vec<captions.transcript.Word> = []
+                for i in 0..k {
+                    let t = from + i.to_i64() * 300 + chance(mut seed, 200).to_i64()
+                    let w = if k < said.len() && chance(mut seed, 6) == 0 { list[chance(mut seed, list.len())].clone() } else { said[i].clone() }
+                    if k < said.len() && chance(mut seed, 12) == 0 { continue }
+                    guess.push(captions.transcript.Word { text: move w, t0: t, t1: t + 250 })
+                }
+                let _ = s.hear(from, move guess, before)
+                for _ in 0..3 { now += 100; let _ = s.settle(now) }
+            }
+            for w in said { truth.push(w.clone()) }
+            before = from
+            from += said.len().to_i64() * 300 + 900
+        }
+        for _ in 0..150 { now += 100; let _ = s.settle(now) }
+        assert std.text.join(s.transcript.words.map({ w => w.text.clone() }), " ") == std.text.join(truth, " ")
+        assert std.text.join(s.text().words.map({ w => w.text.clone() }), " ") == std.text.join(truth, " ")
+    }
+}

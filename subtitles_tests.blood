@@ -1,0 +1,110 @@
+/// Subtitles for video: lines that are never taken back, and what OBS is told.
+namespace captions.subtitles_tests
+
+fn words(text: str, from: i64) -> Vec<captions.transcript.Word> {
+    let at = from
+    let out: Vec<captions.transcript.Word> = []
+    for w in text.split(" ") { out.push(captions.transcript.Word { text: w.clone(), t0: at, t1: at + 280 }); at += 300 }
+    out
+}
+
+/// Speech as the listener reports it, word by word, with `cut` called ten times a second. Gives the lines.
+fn speak(mut c: captions.subtitles.Cutter, mut t: captions.transcript.Transcript, text: str, from: i64, wait: i64) -> Vec<str> {
+    let all = words(text, from)
+    let out: Vec<str> = []
+    let now = from
+    while now < all[all.len() - 1].t1 + wait {
+        let _ = t.hear(from, all.filter({ w => w.t1 <= now }), from)
+        for l in c.cut(t, (now + 100000).to_u64(), { _at => false }) { out.push(l.text.clone()) }
+        now += 100
+    }
+    out
+}
+
+test "speech becomes lines that fit, and every word comes once" {
+    let (c, t) = (captions.subtitles.Cutter {}, captions.transcript.Transcript {})
+    let text = "Good morning, everyone, and welcome. We have been reading through the Gospel of John these past weeks. Amen."
+    let lines = speak(mut c, mut t, text, 0, 3000)
+    assert std.text.join(lines, " ") == text
+    assert lines.len() >= 4 && !lines.any({ l => std.text.char_count(l) > captions.subtitles.WIDE })
+    // A sentence that is over does not take words of the next one along.
+    assert speak(mut c, mut t, "Let us pray together. Father, we thank you.", 60000, 3000) == ["Let us pray together.", "Father, we thank you."]
+}
+
+test "a word that is still changing waits, and one that has gone out is not sent again" {
+    let (c, t) = (captions.subtitles.Cutter {}, captions.transcript.Transcript {})
+    let _ = t.hear(0, words("Then he said to the man there we go", 0), 0)
+    assert c.cut(t, 0, { _at => false }).is_empty()
+    let _ = t.hear(0, words("Then he said to them men there we go", 0), 0)
+    let first = c.cut(t, 800, { _at => false })
+    assert first.is_empty()
+    let sent = c.cut(t, 1600, { _at => false })
+    assert sent.len() == 1 && sent[0].text == "Then he said to them men there" && sent[0].t0 == 0
+    // Heard once more, with other times: only what comes after it goes out.
+    let _ = t.hear(0, words("Then he said to them men there we go on.", 900), 0)
+    let rest: Vec<str> = []
+    for k in 0..30u64 { for l in c.cut(t, 1700 + k * 100, { _at => false }) { rest.push(l.text.clone()) } }
+    assert rest == ["we go on."]
+}
+
+test "a stray word waits a little longer for the next one" {
+    let (c, t) = (captions.subtitles.Cutter {}, captions.transcript.Transcript {})
+    let _ = t.hear(0, words("Good", 0), 0)
+    assert c.cut(t, 0, { _at => false }).is_empty() && c.cut(t, 1500, { _at => false }).is_empty()
+    let _ = t.hear(0, words("Good morning, dear friends.", 0), 0)
+    assert c.cut(t, 2000, { _at => false }).is_empty()
+    let lines = c.cut(t, 3300, { _at => false })
+    assert lines.len() == 1 && lines[0].text == "Good morning, dear friends."
+}
+
+test "what is private stays out, and a cleared transcript starts again" {
+    let (c, t) = (captions.subtitles.Cutter {}, captions.transcript.Transcript {})
+    let _ = t.hear(0, words("Welcome. Private matter here. Let us sing.", 0), 100000)
+    let lines = c.cut(t, 0, { at => at >= 300 && at < 1200 })
+    assert std.text.join(lines.map({ l => l.text.clone() }), " ") == "Welcome. Let us sing."
+    t.clear()
+    c.forget()
+    let _ = t.hear(0, words("A new service.", 0), 100000)
+    assert c.cut(t, 0, { _at => false }).len() == 1
+}
+
+test "a translated sentence goes out when it is over and translated" {
+    let (c, t) = (captions.subtitles.Cutter {}, captions.transcript.Transcript {})
+    t.speak(.Norwegian, 0)
+    t.show(.English, true)
+    let _ = t.hear(0, words("God morgen alle sammen, og velkommen hit til oss.", 0), 100000)
+    assert c.cut(t, 5000, { _at => false }).is_empty()
+    let .Some(j) = t.to_translate(true) else { assert false; return }
+    t.translated_to(j, "Good morning everyone, and welcome here to us.")
+    let lines = c.cut(t, 5100, { _at => false })
+    assert std.text.join(lines.map({ l => l.text.clone() }), " ") == "Good morning everyone, and welcome here to us."
+    assert lines[0].t0 == 0 && lines[lines.len() - 1].t1 == t.words[t.words.len() - 1].t1
+    assert c.cut(t, 9000, { _at => false }).is_empty()
+}
+
+test "a line for another program" {
+    let l = captions.subtitles.Line { id: 7, t0: 12340, t1: 14050, text: "He said: \"Follow me.\"" }
+    assert l.to_json() == "{\"id\":7,\"start\":12.34,\"end\":14.05,\"text\":\"He said: \\\"Follow me.\\\"\"}"
+}
+
+test "OBS is answered as its documentation says" {
+    let o = captions.obs.Obs { at: captions.obs.USUAL, password: "supersecretpassword" }
+    let hello = "{\"d\":{\"authentication\":{\"challenge\":\"+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=\",\"salt\":\"lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=\"},\"obsWebSocketVersion\":\"5.5.2\",\"rpcVersion\":1},\"op\":0}"
+    let reply = o.heard(hello)
+    assert reply.contains("\"op\":1") && !reply.contains("supersecret")
+    assert reply.contains("\"authentication\":\"1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4=\"")
+    // Without a password there is nothing to prove.
+    assert !o.heard("{\"d\":{\"obsWebSocketVersion\":\"5.5.2\",\"rpcVersion\":1},\"op\":0}").contains("authentication")
+    assert o.heard("{\"d\":{\"negotiatedRpcVersion\":1},\"op\":2}").contains("GetStreamStatus") && o.state is .Up && !o.streaming
+    let _ = o.heard("{\"d\":{\"requestId\":\"status\",\"requestStatus\":{\"code\":100,\"result\":true},\"requestType\":\"GetStreamStatus\",\"responseData\":{\"outputActive\":true}},\"op\":7}")
+    assert o.streaming
+    let _ = o.heard("{\"d\":{\"eventData\":{\"outputActive\":false,\"outputState\":\"OBS_WEBSOCKET_OUTPUT_STOPPED\"},\"eventIntent\":64,\"eventType\":\"StreamStateChanged\"},\"op\":5}")
+    assert !o.streaming
+}
+
+test "where OBS is, and what closed captions can show" {
+    assert captions.obs.place("localhost:4455") is .Some(p) && p.0 == "localhost" && p.1 == 4455
+    assert captions.obs.place(" 192.168.1.20 ") is .Some(q) && q.0 == "192.168.1.20" && q.1 == 4455
+    for bad in ["", "4455", "localhost:0", "localhost:99999", "studio.local:4455", "192.168.1:4455", "192.168.1.300:4455", "ws://localhost:4455"] { assert captions.obs.place(bad) is .None }
+    assert captions.obs.simple("«Så går æren til Gud …» – Bjørn") == "\"Så går aeren til Gud ...\" - Bjørn"
+}

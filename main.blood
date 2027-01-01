@@ -15,6 +15,9 @@ struct Places {
     page: Vec<str>
     relay: str
     tunnel: str = ""
+    /// The page for video programs, and the password of OBS.
+    stage: Vec<str>
+    obs: str
 }
 
 fn places() -> Places needs { captions.engine.Native } {
@@ -28,6 +31,8 @@ fn places() -> Places needs { captions.engine.Native } {
         settings: "$data/settings.txt"
         page: ["$exe/viewer.html", "$exe/../Resources/viewer.html", "assets/viewer.html"]
         relay: "$data/relay.txt"
+        stage: ["$exe/subtitles.html", "$exe/../Resources/subtitles.html", "assets/subtitles.html"]
+        obs: "$data/obs.txt"
     }
 }
 
@@ -50,8 +55,13 @@ fn obey(mut a: captions.app.App, mut link: captions.link.Link, sh: ui.Window, co
                 if on { share(mut a, mut link, places) }
             }
             .SaveRelay => std.sys.Fs.write_atomic(places.relay, "${a.share.relay.at}#${a.share.relay.key}\n") ?? ()
-            .CopyLink { church } => {
-                let done = sh.clipboard_write(if church { a.share.church } else { a.share.link() })
+            .Video { on } => { if on { video(mut a, mut link, places) } else { link.stop_video(mut a) } }
+            .SaveObs => {
+                std.sys.Fs.write_atomic(places.obs, "${a.video.obs.password}\n") ?? ()
+                if a.video.on { a.video.obs.connect(captions.engine.Native.now_ms()) }
+            }
+            .CopyText { text } => {
+                let done = sh.clipboard_write(text)
                 a.say(if done { a.t("Link copied", "Lenken er kopiert") } else { a.t("Copying did not work", "Kopieringen virket ikke") }, captions.engine.Native.now_ms())
             }
             .CopyTranscript => {
@@ -78,9 +88,23 @@ fn share(mut a: captions.app.App, mut link: captions.link.Link, places: Places) 
     }
     if a.settings.room.is_empty() { a.say(a.t("Sharing did not start. Please try again.", "Delingen startet ikke. Prøv igjen."), captions.engine.Native.now_ms()); return }
     a.share.code = a.settings.room.clone()
-    let page = ""
-    for path in places.page { if page.is_empty() { page = std.sys.Fs.read_text(path) ?? "" } }
-    link.start(mut a, page, captions.engine.Native.now_ms())
+    link.start(mut a, first(places.page), captions.engine.Native.now_ms())
+}
+
+/// The text of the first of these files that is there, or "".
+fn first(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    for path in paths { let text = std.sys.Fs.read_text(path) ?? ""; if !text.is_empty() { return text } }
+    ""
+}
+
+/// Starts the subtitles for video, with the same link as last time.
+fn video(mut a: captions.app.App, mut link: captions.link.Link, places: Places) needs { std.sys.Fs, std.sys.Random, captions.engine.Native, captions.link.Net } {
+    if a.settings.stage.is_empty() {
+        a.settings.stage = captions.share.new_code() ?? ""
+        std.sys.Fs.write_atomic(places.settings, a.settings.to_text()) ?? ()
+    }
+    if !a.settings.stage.is_empty() { link.start_video(mut a, first(places.stage), captions.engine.Native.now_ms()) }
+    if !a.video.on { a.say(a.t("The subtitles did not start. Please try again.", "Undertekstene startet ikke. Prøv igjen."), captions.engine.Native.now_ms()) }
 }
 
 /// Makes the picture of the QR code when the link has changed.
@@ -121,6 +145,11 @@ pub fn main() -> u8 {
         a.share.tool = at.tunnel.clone()
         a.share.wide = !at.tunnel.is_empty()
         if args.contains("--share") { a.orders.push(.Share { on: true }) }
+        // `--obs FILE` holds another password for OBS, and `--video` starts the subtitles for video at once.
+        let obs = after(args, "--obs")
+        if !obs.is_empty() { at.obs = move obs }
+        a.video.obs = captions.obs.Obs { at: a.settings.obs.clone(), password: (std.sys.Fs.read_text(at.obs) ?? "").trim().clone() }
+        if a.settings.video || args.contains("--video") { a.orders.push(.Video { on: true }) }
         a.interpreted()
         let play = after(args, "--play")
         let commands: std.sync.Channel<captions.listener.Command> = std.sync.Channel.new(64)
@@ -225,6 +254,7 @@ fn window(
             a.status = .Listening
             let _ = commands.try_send(.Start { source: captions.engine.FILE, device: -1, path: play.clone() })
         }
+        if a.settle(captions.engine.Native.now_ms()) { changed = true }
         if changed { w.invalidate() }
 
         let open = {
@@ -234,7 +264,7 @@ fn window(
                 move cmds
             }
         }
-        if !open { link.stop(mut a); break }
+        if !open { link.stop(mut a); link.stop_video(mut a); break }
         if !a.orders.is_empty() { obey(mut a, mut link, sh, commands, wishes, at); w.invalidate() }
         if link.tick(mut a, captions.engine.Native.now_ms()) { picture(mut a, mut sh); w.invalidate() }
         if !a.toast.is_empty() && captions.engine.Native.now_ms() > a.toast_until { a.toast = ""; w.invalidate() }

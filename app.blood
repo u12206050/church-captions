@@ -6,7 +6,11 @@ namespace captions.app
 pub enum Status { Loading, Ready, Listening, Broken }
 
 @derive(Copy, Eq, Show)
-pub enum Sheet { None, Sound, Languages, Display, Transcript, Share }
+pub enum Sheet { None, Sound, Languages, Display, Transcript, Share, Video }
+
+/// The links to the subtitles for video.
+@derive(Copy, Eq, Show)
+pub enum Outlet { Here, Near, Feed }
 
 /// The "Who is speaking?" sheet.
 pub struct Naming {
@@ -31,9 +35,12 @@ pub enum Order {
     LoadBibles
     Interpreted { on: bool }
     Share { on: bool }
-    CopyLink { church: bool }
+    CopyText { text: str }
     NewLink
     SaveRelay
+    Video { on: bool }
+    /// Keeps the password of OBS, and connects to it anew.
+    SaveObs
 }
 
 pub enum Msg {
@@ -50,6 +57,8 @@ pub enum Msg {
     FewerSentences
     Speakers
     EnglishOnly
+    /// Words wait this many seconds before they are shown.
+    Wait { seconds: u64 }
     Translation { name: str }
     Spoken { to: captions.language.Language }
     Shown { to: captions.language.Language }
@@ -83,6 +92,14 @@ pub enum Msg {
     RelayAsk
     RelayTyped { text: str }
     RelaySave
+    Video { on: bool }
+    VideoCopy { what: Outlet }
+    /// Opens or leaves the page for the password of OBS.
+    ObsAsk
+    ObsPassword { text: str }
+    ObsPlace { text: str }
+    ObsSave
+    ObsOff
     Bar
     FullScreen
 }
@@ -116,6 +133,13 @@ pub struct App {
     pub coding: bool = false
     pub relay_typed: str = ""
     pub relay_wrong: bool = false
+    /// Subtitles for OBS and other video programs.
+    pub video: captions.video.Video = captions.video.Video {}
+    /// Asking for the password of OBS.
+    pub obs_asking: bool = false
+    pub obs_password: str = ""
+    pub obs_place: str = ""
+    pub obs_wrong: bool = false
     /// A passage picked by hand; `.None` shows the latest one.
     pub picked: Option<captions.session.Citation> = .None
     pub find: str = ""
@@ -183,12 +207,18 @@ pub fn App.card(a: App) -> Option<captions.session.Citation> {
     if a.session.current() is .Some(x) { .Some(x.0) } else { .None }
 }
 
-/// Passes on whether other languages are left out.
+/// Passes on whether other languages are left out, and how long words wait.
 pub fn App.interpreted(mut a: App) {
     a.session.set_english_only(a.settings.english_only)
+    a.session.set_wait(a.settings.wait * 1000)
     a.orders.push(.Interpreted { on: a.settings.english_only })
     a.trim()
 }
+
+/// Nothing that is said now goes out.
+pub fn App.paused(a: App) -> bool { a.share.on && a.share.paused || a.video.on && a.video.text.paused }
+
+priv fn App.leave_obs(mut a: App) { a.obs_asking = false; a.obs_password = ""; a.obs_wrong = false }
 
 /// Something was said in another language, and the interpreter has yet to come.
 pub fn App.waiting(a: App) -> bool { a.status is .Listening && a.session.skipping() }
@@ -213,7 +243,14 @@ priv fn App.listen(mut a: App) {
 
 /// Moves the drawn part along, in big steps, and only while the user is at the newest words.
 priv fn App.trim(mut a: App) {
-    if a.follow { a.first = a.session.transcript.paragraphs.len().saturating_sub(60) / 20 * 20 }
+    if a.follow { a.first = a.session.text().paragraphs.len().saturating_sub(60) / 20 * 20 }
+}
+
+/// Shows words that have waited long enough. True when there were any.
+pub fn App.settle(mut a: App, now: u64) -> bool {
+    if !a.session.settle(now) { return false }
+    a.trim()
+    true
 }
 
 /// Something the listener reported.
@@ -274,6 +311,7 @@ pub fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             a.clearing = false
             a.renewing = false
             a.coding = false
+            a.leave_obs()
             if sheet is .Sound { a.orders.push(.RefreshDevices) }
         }
         .Close => { a.sheet = .None; a.naming.open = false }
@@ -307,6 +345,7 @@ pub fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             keep = true
         }
         .EnglishOnly => { a.settings.english_only = !a.settings.english_only; a.interpreted(); keep = true }
+        .Wait { seconds } => { a.settings.wait = seconds; a.session.set_wait(seconds * 1000); a.trim(); keep = true }
         .Microphone { name } => a.choose(captions.engine.MICROPHONE, name)
         .ComputerSound => a.choose(captions.engine.COMPUTER, "")
         .Name { speaker, paragraph } => {
@@ -317,7 +356,7 @@ pub fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .NameOnlyHere => a.naming.only_here = !a.naming.only_here
         .NameSave => {
             let n = std.mem.replace(mut a.naming, Naming {})
-            if n.only_here { a.session.transcript.reassign(n.paragraph, n.text) }
+            if n.only_here { a.session.reassign(n.paragraph, n.text) }
             else { a.session.transcript.rename(n.speaker, n.text) }
         }
         .ShowVerse { index } => { if index < a.session.verses.len() { a.picked = .Some(a.session.verses[index]) } }
@@ -345,12 +384,18 @@ pub fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             a.sheet = .None
             a.follow = true
             a.share.forget()
+            a.video.forget()
             a.orders.push(.Forget)
         }
         .Share { on } => { a.share.wide = on; a.orders.push(.Share { on }) }
         .ShareHere => { a.share.wide = false; a.orders.push(.Share { on: true }) }
-        .SharePause => { if a.share.paused { a.share.go_on(a.session) } else { a.share.pause(a.session) } }
-        .ShareCopy { church } => a.orders.push(.CopyLink { church })
+        .SharePause => {
+            // Something private is not for the video either.
+            let stop = !a.paused()
+            if a.share.on { if stop { a.share.pause(a.session) } else { a.share.go_on(a.session) } }
+            if a.video.on { if stop { a.video.text.pause(a.session) } else { a.video.text.go_on(a.session) } }
+        }
+        .ShareCopy { church } => a.orders.push(.CopyText { text: if church { a.share.church.clone() } else { a.share.link() } })
         .ShareNewAsk => a.renewing = !a.renewing
         .ShareNew => { a.renewing = false; a.orders.push(.NewLink) }
         .RelayAsk => { a.coding = !a.coding; a.relay_typed = ""; a.relay_wrong = false }
@@ -362,6 +407,33 @@ pub fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 a.coding = false
                 a.orders.push(.SaveRelay)
             } else { a.relay_wrong = !a.relay_typed.trim().is_empty() }
+        }
+        .Video { on } => { a.settings.video = on; a.orders.push(.Video { on }); keep = true }
+        .VideoCopy { what } => a.orders.push(.CopyText { text: match what { .Here => a.video.here.clone(), .Near => a.video.near.clone(), .Feed => "${a.video.here}/feed" } })
+        .ObsAsk => {
+            let asking = !a.obs_asking
+            a.leave_obs()
+            a.obs_asking = asking
+            a.obs_place = if a.settings.obs.is_empty() { captions.obs.USUAL } else { a.settings.obs.clone() }
+        }
+        .ObsPassword { text } => a.obs_password = move text
+        .ObsPlace { text } => { a.obs_place = move text; a.obs_wrong = false }
+        .ObsSave => {
+            a.obs_wrong = captions.obs.place(a.obs_place) is .None
+            if !a.obs_wrong {
+                a.settings.obs = a.obs_place.trim().clone()
+                a.video.obs = captions.obs.Obs { at: a.settings.obs.clone(), password: a.obs_password.trim().clone() }
+                a.leave_obs()
+                a.orders.push(.SaveObs)
+                keep = true
+            }
+        }
+        .ObsOff => {
+            a.settings.obs = ""
+            a.video.obs = captions.obs.Obs {}
+            a.leave_obs()
+            a.orders.push(.SaveObs)
+            keep = true
         }
         .Bar => a.bar = !a.bar
         .FullScreen => cmds.fullscreen()

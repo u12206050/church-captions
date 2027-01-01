@@ -18,12 +18,12 @@ Package {
                 c_flags: ["-std=gnu23", "-O2"]
             }
             macos: Link {
-                c_sources: ["native/tap_mac.m", "native/share_mac.m", "native/share_local.c"]
+                c_sources: ["native/tap_mac.m", "native/share_mac.m", "native/share_local.c", "native/obs.c"]
                 c_flags: ["-fobjc-arc"]
                 frameworks: ["CoreAudio", "AudioToolbox", "Foundation"]
             }
             windows: Link {
-                c_sources: ["native/share_win.c", "native/share_local.c"]
+                c_sources: ["native/share_win.c", "native/share_local.c", "native/obs.c"]
                 libs: ["ole32", "user32", "advapi32", "shell32", "winhttp", "ws2_32"]
                 ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
             }

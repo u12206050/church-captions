@@ -113,7 +113,7 @@ fn Core.tr(c: Core) -> u64 {
 fn Core.t(c: Core, english: str, norwegian: str) -> str { c.shown.say(english, norwegian) }
 
 fn Core.para(c: Core, i: u64, first: bool, from: u64) -> Para {
-    let t = c.session.transcript
+    let t = c.session.text()
     let p = t.paragraphs[i]
     Para {
         i, who: p.speaker, name: t.name(p.speaker), named: !t.given_name(p.speaker).is_empty()
@@ -129,14 +129,15 @@ fn Core.passage(c: Core, x: captions.session.Citation, more: u64) -> Passage {
         let text = if l.text.is_empty() { c.t("This verse is not in this translation.", "Dette verset er ikke med i denne oversettelsen.") } else { l.text.clone() }
         lines.push(Line { n: l.number.clone(), text: move text, inside: l.inside, read: l.read, now: l.now })
     }
-    let at = c.session.transcript.paragraphs.find_index({ p =>
-        p.to > p.from && x.t1 >= c.session.transcript.words[p.from].t0 && x.t1 <= c.session.transcript.words[p.to - 1].t1
+    let t = c.session.text()
+    let at = t.paragraphs.find_index({ p =>
+        p.to > p.from && x.t1 >= t.words[p.from].t0 && x.t1 <= t.words[p.to - 1].t1
     })
     Passage { label: c.session.label(x), at: if at is .Some(i) && x.t1 >= 0 { i.to_i64() } else { -1 }, lines: move lines }
 }
 
 fn Core.screen(c: Core) -> Screen {
-    let t = c.session.transcript
+    let t = c.session.text()
     let count = t.paragraphs.len()
     let first = if c.all { 0 } else { count.saturating_sub(RECENT) / 20 * 20 }
     let from = t.last_sentences(c.sentences)
@@ -241,6 +242,7 @@ fn Core.obey(mut c: Core, line: str, commands: std.sync.Channel<captions.listene
             let _ = wishes.try_send(captions.library.Wish { spoken: c.spoken, shown: c.shown })
         }
         "english" => { c.session.set_english_only(rest == "1"); let _ = commands.try_send(.Interpreted { on: rest == "1" }) }
+        "wait" => c.session.set_wait(std.num.min(std.num.parse_u64(rest) ?? 0, 10) * 1000)
         "sentences" => c.sentences = std.num.clamp(std.num.parse_u64(rest) ?? 3, 1, 8)
         "all" => c.all = true
         "recent" => c.all = false
@@ -261,8 +263,8 @@ fn Core.obey(mut c: Core, line: str, commands: std.sync.Channel<captions.listene
         "name" | "only" => {
             let (which, name) = halves(rest)
             let i = std.num.parse_u64(which) ?? std.u64.MAX
-            if verb == "only" { if i < c.session.transcript.paragraphs.len() { c.session.transcript.reassign(i, name) } }
-            else if c.session.transcript.paragraphs.any({ x => x.speaker == i }) { c.session.transcript.rename(i, name) }
+            if verb == "only" { c.session.reassign(i, name) }
+            else if c.session.text().paragraphs.any({ x => x.speaker == i }) { c.session.transcript.rename(i, name) }
         }
         // The user added a Bible.
         "reload" => { let _ = wishes.try_send(captions.library.Wish { spoken: c.spoken, shown: c.shown }) }
@@ -334,6 +336,7 @@ fn go() needs { std.sys.Fs, std.tasks.Tasks, captions.engine.Native, Phone } {
                 c.translated(d)
                 changed = true
             }
+            if c.session.settle(captions.engine.Native.now_ms()) { changed = true }
             // Nobody sees the live sentence while the phone is put away.
             if !c.translating {
                 let now = captions.engine.Native.now_ms()

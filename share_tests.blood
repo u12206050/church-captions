@@ -208,3 +208,36 @@ test "a verse named just before a pause is still sent" {
         assert news(mut s, x).contains("\"label\":\"John 3:16\"")
     }
 }
+
+test "words that wait on screen wait for readers too, and a pause stays private" {
+    let x = captions.session.Session.new(captions.bible.Bible {})
+    x.set_wait(4000)
+    let s = captions.share.Share {}
+    s.begin(x)
+    say(mut x, "Welcome everyone.", 10000)
+    let _ = x.settle(100)
+    assert !news(mut s, x).contains("Welcome")
+    // The pause begins before the words are on screen. They were said before it.
+    s.pause(x)
+    say(mut x, "Private matter.", 20000)
+    let _ = x.settle(200)
+    let _ = x.settle(4200)
+    assert x.text().to_text().contains("Private")
+    let paused = news(mut s, x)
+    assert paused.contains("Welcome everyone.") && !paused.contains("Private") && !s.whole().contains("Private")
+    // What was said in the pause and comes on screen after it stays private as well.
+    say(mut x, "Another secret.", 30000)
+    let _ = x.settle(4300)
+    s.go_on(x)
+    say(mut x, "Another secret. Amen.", 30000)
+    say(mut x, "Let us sing.", 40000)
+    let _ = x.settle(5000)
+    let _ = x.settle(9000)
+    assert x.text().to_text().contains("Another secret. Amen.")
+    let after = news(mut s, x)
+    assert after.contains("Let us sing.") && !after.contains("secret") && !after.contains("Amen") && !s.whole().contains("Private")
+    // Turning it off or on in the middle shows readers the same.
+    x.set_wait(0)
+    let _ = news(mut s, x)
+    assert s.whole().contains("Let us sing.") && !s.whole().contains("secret") && !s.whole().contains("Private")
+}

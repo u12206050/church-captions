@@ -81,7 +81,6 @@ priv fn end_of(x: captions.session.Session) -> i64 {
 
 /// Starts sharing what is said from now on. What was said before stays here.
 pub fn Share.begin(mut s: Share, x: captions.session.Session) {
-    s.on = true
     s.paused = false
     s.gaps = if x.transcript.words.is_empty() { [] } else { [Gap { from: std.i64.MIN, to: end_of(x) }] }
     s.paras = []
@@ -112,7 +111,7 @@ pub fn Share.forget(mut s: Share) {
 priv fn Share.look_again(mut s: Share) { for i in 0..s.paras.len() { s.paras[i].rev = UNKNOWN } }
 
 /// Whether readers do not get what was said at `t`.
-priv fn Share.hidden(s: Share, t: i64) -> bool {
+pub fn Share.hidden(s: Share, t: i64) -> bool {
     (s.paused && t >= s.since) || s.gaps.any({ g => t >= g.from && t < g.to })
 }
 
@@ -180,7 +179,7 @@ priv fn Share.passage(s: Share, x: captions.session.Session, translation: u64) -
 
 /// Takes in how things are now, and gives the message for readers, "" when nothing changed.
 pub fn Share.news(mut s: Share, x: captions.session.Session, translation: u64, names: bool, status: str) -> str {
-    let t = x.transcript
+    let t = x.text()
     let pieces: Vec<Piece> = []
     let count = t.paragraphs.len()
     // The speaker of the last paragraph on show.

@@ -83,6 +83,7 @@ test "sharing is paused, cleared and set up from its sheet" {
     assert a.orders[a.orders.len() - 1] is .Share { on: true } && a.share.wide
     press(mut a, .ShareHere)
     assert a.orders[a.orders.len() - 1] is .Share { on: true } && !a.share.wide
+    a.share.on = true
     a.share.begin(a.session)
     press(mut a, .SharePause)
     assert a.share.paused
@@ -110,4 +111,77 @@ test "a missing language or translation is explained in words people know" {
     a.settings.shown = .Norwegian
     a.translated(captions.translator.Done { job: captions.transcript.Job { t0: 0, source: "", from: .English, to: .Norwegian }, text: "", problem: .NoTranslator })
     assert a.trouble.contains("på engelsk")
+}
+
+test "a pause holds for phones and video alike, and the video starts by itself next time" {
+    let a = started()
+    press(mut a, .Video { on: true })
+    assert a.settings.video && a.orders[a.orders.len() - 2] is .Video { on: true } && a.orders[a.orders.len() - 1] is .SaveSettings
+    a.video.begin(a.session)
+    a.share.on = true
+    a.share.begin(a.session)
+    press(mut a, .SharePause)
+    assert a.paused() && a.share.paused && a.video.text.paused
+    press(mut a, .SharePause)
+    assert !a.paused() && !a.share.paused && !a.video.text.paused
+    // What was said before stays here.
+    assert a.video.lines(a.session.transcript, 60000).is_empty() && !a.video.text.whole().contains("stand")
+}
+
+test "OBS is connected with a password, which is not shown again" {
+    let a = started()
+    press(mut a, .ObsAsk)
+    assert a.obs_asking && a.obs_place == "localhost:4455"
+    press(mut a, .ObsPassword { text: " abc123 " })
+    press(mut a, .ObsPlace { text: "studio" })
+    press(mut a, .ObsSave)
+    assert a.obs_wrong && a.obs_asking && a.settings.obs.is_empty()
+    press(mut a, .ObsPlace { text: "192.168.1.20:4455" })
+    press(mut a, .ObsSave)
+    assert !a.obs_asking && a.obs_password.is_empty() && a.settings.obs == "192.168.1.20:4455" && a.video.obs.password == "abc123"
+    assert a.orders.any({ o => o is .SaveObs }) && !a.settings.to_text().contains("abc123")
+    press(mut a, .ObsAsk)
+    press(mut a, .ObsOff)
+    assert a.settings.obs.is_empty() && a.video.obs.password.is_empty()
+}
+
+test "what is said during a pause never goes out as a subtitle, also not afterwards" {
+    let a = started()
+    a.video.begin(a.session)
+    let sent = ""
+    let now: u64 = 0
+    // Each part is heard twice, as the listener does, the second time a little moved.
+    let parts: Vec<(i64, str, bool)> = [(100000, "Welcome to the meeting.", false), (110000, "Private matter about somebody.", true), (120000, "Let us sing together.", false)]
+    for (at, text, pause) in parts {
+        if pause || a.paused() { press(mut a, .SharePause) }
+        assert a.paused() == pause
+        for moved in [0i64, 200] {
+            let t: i64 = at + moved
+            let words: Vec<captions.transcript.Word> = []
+            for w in text.split(" ") { words.push(captions.transcript.Word { text: w.clone(), t0: t, t1: t + 300 }); t += 350 }
+            a.heard(.Heard { from: at, words: move words, keep_open: at, done: moved > 0 })
+            for _ in 0..40 { now += 100; for l in a.video.lines(a.session.transcript, now) { sent.push(l.text); sent.push("|") } }
+        }
+    }
+    assert sent == "Welcome to the meeting.|Let us sing together.|"
+}
+
+test "with calmer text the screen waits, while naming and saving go by what is there" {
+    let a = started()
+    press(mut a, .Wait { seconds: 4 })
+    assert a.settings.wait == 4 && a.session.text().to_text() == a.session.transcript.to_text()
+    a.heard(.Heard { from: 9000, words: [captions.transcript.Word { text: "Amen.", t0: 9000, t1: 9300 }], keep_open: 0, done: true })
+    assert !a.settle(1000) && !a.session.text().to_text().contains("Amen") && a.session.transcript.to_text().contains("Amen")
+    // The second paragraph on screen, whichever it is by now in the transcript.
+    press(mut a, .Name { speaker: 2, paragraph: 1 })
+    press(mut a, .NameTyped { text: "Anna" })
+    press(mut a, .NameOnlyHere)
+    press(mut a, .NameSave)
+    assert a.settle(1020) && a.session.text().people() == ["Speaker 1", "Anna"] && a.session.transcript.people().contains("Anna")
+    assert a.settle(5000) && a.session.text().to_text().contains("Amen")
+    press(mut a, .Wait { seconds: 0 })
+    assert a.session.text().to_text() == a.session.transcript.to_text()
+    press(mut a, .Wait { seconds: 2 })
+    press(mut a, .Clear)
+    assert a.session.text().is_empty() && a.first == 0
 }

@@ -1,5 +1,6 @@
-// A web server for one page and one stream of captions, on the church's own network. One thread
-// looks after every connection; `cc_local_tell` hands each reader the news straight away.
+// A web server on the church's own network, with two rooms: one for people's phones, one for video
+// programs such as OBS. Each has a page and a stream of captions. One thread looks after every
+// connection; `cc_local_tell` hands each reader the news straight away.
 #ifndef _WIN32
 #define _DARWIN_C_SOURCE
 #endif
@@ -55,6 +56,7 @@ enum {
     REQUEST = 4096,           // longest request
     BEHIND = 256 * 1024,      // a reader this far behind is dropped; its page comes back and catches up
     PATIENCE_MS = 10000,      // for a request to arrive, or a page to be taken
+    BEAT_MS = 15000,          // a feed with nothing to say still shows that it is there
 };
 
 typedef struct {
@@ -62,6 +64,8 @@ typedef struct {
     bool live;                // gets the captions
     bool last;                // close once everything is out
     bool tunnel;              // came through the tunnel
+    bool feed;                // gets finished lines, not the captions
+    int room;
     uint64_t since;
     size_t n;                 // bytes of `in`
     uint8_t in[REQUEST];
@@ -75,8 +79,9 @@ static reader *g_readers;
 static int g_count;
 static sock g_listener = NO_SOCK, g_inner = NO_SOCK;
 static int g_inner_port;
-static bytes g_page, g_whole;
-static char g_code[64];
+static struct { char code[64]; bytes page; } g_rooms[2]; // closed while `code` is empty
+static bytes g_whole;         // everything the phones have been told
+static int g_port;
 static bool g_on, g_stop;     // g_stop is read and written under the lock
 
 static bool keep(bytes *b, const uint8_t *p, size_t n) {
@@ -211,15 +216,30 @@ static bool request(reader *r) {
     if (strncmp(head, "GET /", 5)) return answer(r, "405 Method Not Allowed", "", "", 0);
     for (const char *p = head + 5; *p && *p != ' ' && *p != '?' && k < sizeof path - 1;) path[k++] = *p++;
     path[k] = 0;
-    size_t c = strlen(g_code), kn = 0;
-    if (!strcmp(path, g_code)) {
+    int room = -1;
+    size_t c = 0, kn = 0;
+    // The tunnel leads to the phones' page only.
+    for (int i = 0; i < (r->tunnel ? 1 : 2) && room < 0; i++) {
+        c = strlen(g_rooms[i].code);
+        if (c && !strncmp(path, g_rooms[i].code, c) && (!path[c] || path[c] == '/')) room = i;
+    }
+    if (room < 0) return answer(r, "404 Not Found", "Content-Type: text/plain\r\n", lost, sizeof lost - 1);
+    r->room = room;
+    if (!path[c]) {
         return answer(r, "200 OK",
             "Content-Type: text/html; charset=utf-8\r\nReferrer-Policy: no-referrer\r\nX-Robots-Tag: noindex\r\n"
             "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n",
-            g_page.p, g_page.n);
+            g_rooms[room].page.p, g_rooms[room].page.n);
+    }
+    if (room == 1 && !strcmp(path + c, "/feed")) {
+        // Server-sent events. A web page from anywhere may read them, once it knows the address.
+        static const char hello[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n:\n\n";
+        r->live = r->feed = true;
+        r->n = 0;
+        return put(r, hello, sizeof hello - 1);
     }
     const char *key = header(head, "sec-websocket-key:", &kn);
-    if (strncmp(path, g_code, c) || strcmp(path + c, "/live") || !key || kn == 0 || kn > 60) return answer(r, "404 Not Found", "Content-Type: text/plain\r\n", lost, sizeof lost - 1);
+    if (room != 0 || strcmp(path + c, "/live") || !key || kn == 0 || kn > 60) return answer(r, "404 Not Found", "Content-Type: text/plain\r\n", lost, sizeof lost - 1);
     char accept[29], h[200];
     accept_key(key, kn, accept);
     int n = snprintf(h, sizeof h, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept);
@@ -256,9 +276,9 @@ static bool receive(reader *r) {
         if (n == 0) return false;
         if (n < 0) return again();
         r->n += (size_t)n;
-        if (r->last) { r->n = 0; continue; }
+        if (r->last || r->feed) { r->n = 0; continue; }
         if (!r->live && !request(r)) return false;
-        if (r->live && !frames(r)) return false;
+        if (r->live && !r->feed && !frames(r)) return false;
         if (r->n >= REQUEST - 1) return false;
     }
 }
@@ -299,8 +319,11 @@ static void *look_after(void *arg) {
             reader *r = &g_readers[i];
             bool ok = true;
             if (p[i + 2].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) ok = receive(r);
+            static const char here[] = "event: here\ndata: 1\n\n";
+            if (ok && r->feed && now - r->since > BEAT_MS) { r->since = now; ok = put(r, here, sizeof here - 1); }
             if (ok && r->len) ok = flush(r);
-            if (!ok || r->len > BEHIND + g_page.n || (!r->live && now - r->since > PATIENCE_MS)) drop(i);
+            if (r->last && !r->len) ok = false;
+            if (!ok || r->len > BEHIND + g_rooms[r->room].page.n || (!r->live && now - r->since > PATIENCE_MS)) drop(i);
         }
         for (int door = 0; door < 2; door++) if (p[door].revents & POLLIN) for (;;) {
             sock s = accept(door ? g_inner : g_listener, NULL, NULL);
@@ -332,9 +355,29 @@ static sock inner(int *port) {
     return s;
 }
 
-int32_t cc_local_start(const uint8_t *code, size_t code_len, const uint8_t *page, size_t page_len) {
-    cc_local_stop();
-    if (code_len == 0 || code_len >= sizeof g_code) return -1;
+// Says goodbye to everybody in a room; call with the lock held.
+static void empty(int room) {
+    g_rooms[room].code[0] = 0;
+    for (int i = 0; i < g_count; i++) if (g_readers[i].room == room && g_readers[i].live) g_readers[i].last = true;
+}
+
+static bool furnish(int room, const uint8_t *code, size_t code_len, const uint8_t *page, size_t page_len) {
+    static const char nothing[] = "{\"all\":true,\"s\":\"waiting\"}";
+    if (!keep(&g_rooms[room].page, page, page_len) || (room == 0 && !keep(&g_whole, (const uint8_t *)nothing, sizeof nothing - 1))) return false;
+    memcpy(g_rooms[room].code, code, code_len);
+    g_rooms[room].code[code_len] = 0;
+    return true;
+}
+
+int32_t cc_local_start(int32_t room, const uint8_t *code, size_t code_len, const uint8_t *page, size_t page_len, int32_t wanted) {
+    if (room < 0 || room > 1 || code_len == 0 || code_len >= sizeof g_rooms[0].code) return -1;
+    if (g_on) {
+        lock();
+        empty(room);
+        bool done = furnish(room, code, code_len, page, page_len);
+        unlock();
+        return done ? g_port : -1;
+    }
 #ifdef _WIN32
     WSADATA w;
     if (WSAStartup(MAKEWORD(2, 2), &w)) return -1;
@@ -354,7 +397,10 @@ int32_t cc_local_start(const uint8_t *code, size_t code_len, const uint8_t *page
 #else
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
 #endif
-    for (int p = 8080; p < 8090 && !port; p++) {
+    // The same port as last time if it is free: the address is written down in other programs.
+    for (int i = -1; i < 10 && !port; i++) {
+        int p = i < 0 ? wanted : 8080 + i;
+        if (p < 1024 || p > 65535) continue;
         struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)p)};
         a.sin_addr.s_addr = htonl(INADDR_ANY);
         if (!bind(s, (struct sockaddr *)&a, sizeof a)) port = p;
@@ -363,13 +409,12 @@ int32_t cc_local_start(const uint8_t *code, size_t code_len, const uint8_t *page
     sock in = inner(&inner_port);
     lock();
     if (!g_readers) g_readers = calloc(READERS, sizeof *g_readers);
-    static const char nothing[] = "{\"all\":true,\"s\":\"waiting\"}";
-    bool ok = port && in != NO_SOCK && g_readers && keep(&g_page, page, page_len) && keep(&g_whole, (const uint8_t *)nothing, sizeof nothing - 1) && set_up(s) && !listen(s, 128);
-    memcpy(g_code, code, code_len);
-    g_code[code_len] = 0;
+    g_rooms[!room].code[0] = 0;
+    bool ok = port && in != NO_SOCK && g_readers && furnish(room, code, code_len, page, page_len) && set_up(s) && !listen(s, 128);
     g_listener = s;
     g_inner = in;
     g_inner_port = inner_port;
+    g_port = port;
     g_stop = false;
     unlock();
 #ifdef _WIN32
@@ -382,11 +427,14 @@ int32_t cc_local_start(const uint8_t *code, size_t code_len, const uint8_t *page
     return port;
 }
 
-void cc_local_stop(void) {
+void cc_local_stop(int32_t room) {
     if (!g_on) return;
     lock();
-    g_stop = true;
+    empty(room != 0);
+    g_stop = !g_rooms[0].code[0] && !g_rooms[1].code[0];
+    bool over = g_stop;
     unlock();
+    if (!over) return;
 #ifdef _WIN32
     WaitForSingleObject(g_thread, INFINITE);
     CloseHandle(g_thread);
@@ -406,18 +454,28 @@ void cc_local_tell(const uint8_t *change, size_t change_len, const uint8_t *whol
     // Whoever cannot take it now is looked after, or dropped, by the thread.
     for (int i = 0; i < g_count; i++) {
         reader *r = &g_readers[i];
-        if (r->live && !r->last && put_frame(r, 1, change, change_len)) flush(r);
+        if (r->live && !r->feed && !r->last && put_frame(r, 1, change, change_len)) flush(r);
+    }
+    unlock();
+}
+
+void cc_local_feed(const uint8_t *line, size_t len) {
+    if (!g_on) return;
+    lock();
+    for (int i = 0; i < g_count; i++) {
+        reader *r = &g_readers[i];
+        if (r->feed && !r->last && put(r, "data: ", 6) && put(r, line, len) && put(r, "\n\n", 2)) flush(r);
     }
     unlock();
 }
 
 int32_t cc_local_inner(void) { return g_on ? g_inner_port : -1; }
 
-int32_t cc_local_viewers(int32_t tunnel) {
+int32_t cc_local_viewers(int32_t room, int32_t tunnel) {
     if (!g_on) return 0;
     lock();
     int32_t n = 0;
-    for (int i = 0; i < g_count; i++) n += g_readers[i].live && !g_readers[i].last && g_readers[i].tunnel == (tunnel != 0);
+    for (int i = 0; i < g_count; i++) n += g_readers[i].live && !g_readers[i].last && g_readers[i].room == room && g_readers[i].tunnel == (tunnel != 0);
     unlock();
     return n;
 }

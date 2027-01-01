@@ -1,0 +1,242 @@
+/// The text for people who find it hard to read while it is being rewritten. The transcript changes many
+/// times while a sentence is heard. Here a word is held back for a while, and then stands as it is. It is
+/// put right only when more speech cannot change it any more, and when the better word has stood for a while.
+namespace captions.steady
+
+pub struct Steady {
+    /// How long words are held back, in milliseconds. 0: not at all, and this text is not used.
+    pub hold: u64 = 0
+    /// What is on screen.
+    pub text: captions.transcript.Transcript = captions.transcript.Transcript {}
+    /// How far the speech had been heard, and when that was.
+    reached: Vec<(u64, i64)> = []
+    /// Words up to here have waited long enough.
+    due: i64 = std.i64.MIN
+    /// Corrections that wait, and since when.
+    waiting: Vec<(str, u64)> = []
+    /// The translations of sentences that are on screen but may still change.
+    kept: Vec<captions.transcript.Piece> = []
+    /// The state of the transcript this was made from, and when it last changed.
+    revs: u64 = std.u64.MAX
+    changed: u64 = 0
+    /// When the two were last compared.
+    compared: u64 = 0
+    /// The user changed something, which does not wait.
+    at_once: bool = false
+    /// Goes up when the text begins anew, so that its paragraphs are not taken for the old ones.
+    turn: u64 = 0
+}
+
+/// A correction must have stayed the same this long.
+const CALM: u64 = 4000
+/// After this long without any change nothing more will come.
+const SILENT: u64 = 6000
+/// How far back the transcript may still change its mind, about who spoke or in which language.
+const BACK: i64 = 120000
+
+/// Waits `hold` from now on. What has been said already is shown at once.
+pub fn Steady.begin(mut s: Steady, hold: u64, t: captions.transcript.Transcript) {
+    s = Steady { hold, turn: s.turn + 1, text: captions.transcript.numbered(s.turn + 1), due: if t.words.is_empty() { std.i64.MIN } else { t.words[t.words.len() - 1].t1 } }
+    let _ = s.follow(t, 0)
+    s.reached = []
+    s.revs = std.u64.MAX
+}
+
+/// Shows what the user has just changed without waiting.
+pub fn Steady.hurry(mut s: Steady) { s.at_once = true; s.revs = std.u64.MAX }
+
+/// A step from the words on screen to those of the transcript: `ours` and `theirs` say which, and are the
+/// same word when both are there.
+@derive(Copy)
+struct Step { ours: Option<u64>, theirs: Option<u64>, equal: bool }
+
+/// Brings the text up to date with `t`. True when something on screen changed.
+pub fn Steady.follow(mut s: Steady, t: captions.transcript.Transcript, now: u64) -> bool {
+    if s.hold == 0 { return false }
+    let n = t.words.len()
+    if n > 0 && (s.reached.is_empty() || t.words[n - 1].t1 > s.reached[s.reached.len() - 1].1) { s.reached.push((now, t.words[n - 1].t1)) }
+    let past = s.reached.count({ r => r.0 + s.hold <= now })
+    let due = if past == 0 { s.due } else { std.num.max(s.due, s.reached[past - 1].1) }
+    if past > 0 { s.reached = s.reached.slice(past, s.reached.len()) }
+    let fresh = s.revs != t.revision()
+    if fresh { s.changed = now }
+    let over = now - s.changed >= SILENT
+    // Comparing takes a while in a long service, so only when the answer can be another one.
+    let before = s.compared
+    let ripe = (over && s.changed + SILENT > before) || s.waiting.any({ w => w.1 + CALM > before && w.1 + CALM <= now })
+    if due == s.due && !fresh && !ripe && std.num.min(t.settled, n) <= s.text.settled { return false }
+    s.compared = now
+    s.due = due
+    s.revs = t.revision()
+    let firm = if over { n } else { std.num.min(t.settled, n) }
+
+    // Long ago both are the same, and so they are up to the first word that was heard otherwise since.
+    let since = if n > 0 { t.words[n - 1].t0 - BACK } else { std.i64.MIN }
+    let (a, b) = (s.text.words.len(), n)
+    while a > 0 && s.text.words[a - 1].t0 >= since { a -= 1 }
+    while b > 0 && t.words[b - 1].t0 >= since { b -= 1 }
+    let words = t.words.slice(0, 0)
+    let from: Vec<Option<u64>> = []
+    let k = b
+    while a < s.text.words.len() && k < n && s.text.words[a].t0 == t.words[k].t0 && s.text.words[a].text == t.words[k].text { words.push(s.text.words[a].clone()); from.push(.Some(k)); a += 1; k += 1 }
+    let ours = s.text.words.slice(a, s.text.words.len())
+    let steps = align(ours, t.words, k)
+
+    let calm = if s.at_once { 0 } else { CALM }
+    s.at_once = false
+    let waiting: Vec<(str, u64)> = []
+    let next = k
+    let i: u64 = 0
+    while i < steps.len() {
+        let x = steps[i]
+        if x.equal {
+            let (o, p) = (x.ours ?? 0, x.theirs ?? 0)
+            let w = ours[o].clone()
+            // A comma is not worth it, but the end of a sentence is.
+            if p < firm && captions.transcript.ends_sentence(w.text) != captions.transcript.ends_sentence(t.words[p].text) { w = t.words[p].clone() }
+            words.push(move w)
+            from.push(.Some(p))
+            next = p + 1
+            i += 1
+            continue
+        }
+        // Everything that differs in one place is put right at once.
+        let end = i
+        let (old, new) = ("", "")
+        let (first, last) = (next, next)
+        while end < steps.len() && !steps[end].equal {
+            if steps[end].ours is .Some(o) { old.push(ours[o].text); old.push(" ") }
+            if steps[end].theirs is .Some(p) { new.push(t.words[p].text); new.push(" "); last = p + 1 }
+            end += 1
+        }
+        let key = "$old> $new"
+        let stood = waiting_since(s.waiting, key) ?? now
+        if last <= firm && (last < firm || first < last || over) && now - stood >= calm {
+            for p in first..last { words.push(t.words[p].clone()); from.push(.Some(p)) }
+        } else {
+            for j in i..end { if steps[j].ours is .Some(o) { words.push(ours[o].clone()); from.push(.None) } }
+            waiting.push((move key, stood))
+        }
+        next = last
+        i = end
+    }
+    // Who said it comes a little late, and is not certain at first.
+    let run = ""
+    let gone = false
+    for i in 0..words.len() {
+        let .Some(p) = from[i] else { continue }
+        let who = t.words[p].speaker
+        if who == words[i].speaker { run = ""; continue }
+        if words[i].speaker == 0 { words[i].speaker = who; continue }
+        if run.is_empty() || !run.ends_with("@$who") {
+            run = "${words[i].t0}@$who"
+            let stood = waiting_since(s.waiting, run) ?? now
+            gone = now - stood >= calm
+            if !gone { waiting.push((run.clone(), stood)) }
+        }
+        if gone { words[i].speaker = who }
+    }
+    s.waiting = move waiting
+
+    // Words that have waited long enough.
+    while next < n {
+        let last = group(t.words, next)
+        if t.foreign(next) {
+            // A translation comes a sentence at a time, once it is there. The rest of a sentence that seemed to
+            // be over comes along with it when that is put right.
+            let begins = next == 0 || !t.foreign(next - 1) || captions.transcript.ends_sentence(t.words[next - 1].text)
+            let end = t.sentence_end(next, n)
+            if t.words[end - 1].t1 > due || (end > firm && !captions.transcript.ends_sentence(t.words[end - 1].text)) { break }
+            if begins { if t.exact(next, end) is .Some(p) { s.kept.push(p.clone()) } else { break } }
+            last = end - 1
+        } else if t.words[last].t1 > due && last >= firm { break }
+        for p in next..=last { words.push(t.words[p].clone()); from.push(.Some(p)) }
+        next = last + 1
+    }
+    dress(mut words, from, t.words, firm)
+    s.kept.retain({ p => p.t0 >= since })
+    s.text.become(t, b, firm, move words, s.kept)
+}
+
+priv fn waiting_since(all: Vec<(str, u64)>, key: str) -> Option<u64> {
+    for w in all { if w.0 == key { return .Some(w.1) } }
+    .None
+}
+
+/// "John 3" becomes "John 3:16" when the verse is named: takes from the transcript which words are written
+/// together. `from` says which of its words these are.
+priv fn dress(mut words: Vec<captions.transcript.Word>, from: Vec<Option<u64>>, theirs: Vec<captions.transcript.Word>, firm: u64) {
+    let i: u64 = 0
+    while i < words.len() {
+        let .Some(p) = from[i] else { i += 1; continue }
+        words[i].skipped = theirs[p].skipped
+        let last = group(theirs, p)
+        let whole = i + last - p < words.len()
+        for k in p..=last { if whole && from[i + k - p] != .Some(k) { whole = false } }
+        if whole && (last > p || !theirs[p].written.is_empty() || p < firm) {
+            for k in p..=last {
+                let j = i + k - p
+                words[j].written = theirs[k].written.clone()
+                words[j].abroad = theirs[k].abroad.clone()
+                words[j].hidden = theirs[k].hidden
+            }
+            i += last - p
+        }
+        i += 1
+    }
+    // A word stays hidden only behind the one it is written together with.
+    let together = false
+    for w in mut words {
+        if !w.written.is_empty() { together = true } else if !w.hidden { together = false } else if !together { w.hidden = false }
+    }
+}
+
+/// The last of the words written together with word `i`.
+priv fn group(words: Vec<captions.transcript.Word>, i: u64) -> u64 {
+    let last = i
+    while last + 1 < words.len() && words[last + 1].hidden { last += 1 }
+    last
+}
+
+/// The way from `ours` to the beginning of what `theirs` says from `at` on, with the fewest changes. What
+/// comes after that in `theirs` is new.
+priv fn align(ours: Vec<captions.transcript.Word>, theirs: Vec<captions.transcript.Word>, at: u64) -> Vec<Step> {
+    let (m, n) = (ours.len(), theirs.len() - at)
+    let out: Vec<Step> = []
+    if m == 0 { return out }
+    let wide = n + 1
+    // cost[i * wide + j]: from the first i of ours to the first j of theirs.
+    let cost: Vec<i64> = Vec.filled((m + 1) * wide, 0)
+    let a = ours.map({ w => captions.words.plain(w.text) })
+    let b = theirs.slice(at, theirs.len()).map({ w => captions.words.plain(w.text) })
+    for j in 1..=n { cost[j] = j.to_i64() * 10 }
+    for i in 1..=m {
+        cost[i * wide] = i.to_i64() * 10
+        for j in 1..=n {
+            let c = if a[i - 1] == b[j - 1] { cost[(i - 1) * wide + j - 1] + moved(ours[i - 1], theirs[at + j - 1]) } else { std.i64.MAX }
+            cost[i * wide + j] = std.num.min(c, std.num.min(cost[(i - 1) * wide + j], cost[i * wide + j - 1]) + 10)
+        }
+    }
+    // Where ours ends in theirs. A last word that was heard otherwise ends where it was said.
+    let j: u64 = 0
+    for k in 1..=n { if cost[m * wide + k] < cost[m * wide + j] { j = k } }
+    let i = m
+    if j == 0 || a[m - 1] != b[j - 1] { while j < n && middle(theirs[at + j]) <= ours[m - 1].t1 { j += 1 } }
+    while i > 0 || j > 0 {
+        let here = cost[i * wide + j]
+        if i > 0 && j > 0 && a[i - 1] == b[j - 1] && here == cost[(i - 1) * wide + j - 1] + moved(ours[i - 1], theirs[at + j - 1]) {
+            i -= 1
+            j -= 1
+            out.push(Step { ours: .Some(i), theirs: .Some(at + j), equal: true })
+        }
+        else if i > 0 && (j == 0 || here == cost[(i - 1) * wide + j] + 10) { i -= 1; out.push(Step { ours: .Some(i), theirs: .None, equal: false }) }
+        else { j -= 1; out.push(Step { ours: .None, theirs: .Some(at + j), equal: false }) }
+    }
+    out.reverse()
+    out
+}
+
+priv fn middle(w: captions.transcript.Word) -> i64 { (w.t0 + w.t1) / 2 }
+
+/// The further apart two words are, the less they are the same one.
+priv fn moved(a: captions.transcript.Word, b: captions.transcript.Word) -> i64 { std.num.min((if a.t0 > b.t0 { a.t0 - b.t0 } else { b.t0 - a.t0 }) / 200, 19) }

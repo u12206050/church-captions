@@ -5,6 +5,8 @@ what is said, shows who is speaking, and puts the Bible verse being read beside 
 English or Norwegian, and shows English or Norwegian. Once set up it needs no internet, and no sound
 leaves the device. On a computer it can also share the text with people's own phones.
 
+**Licence:** free to test for less than 32 days, then [US$100, paid once](LICENSE.md). This is not open source.
+
 **State:** runs on an Apple silicon Mac and on an iPhone (tried on an iPhone 16 Plus with iOS 27). The
 Android app has been tested on virtual phones with Android 10 and 15, not yet on a real one. The Windows code compiles, but no Windows program has been built or run yet.
 
@@ -83,8 +85,8 @@ the verse being read and has a **Stop** button.
 | **Full page** | As much text as fits |
 | **A−  A+** | Smaller or bigger text |
 | **English → Norsk** | The language spoken, and the language shown |
-| **Display** | Colours, bold, where verses appear, interpreter, full screen |
-| **Share** | Let people read along on their own phones |
+| **Display** | Colours, bold, calmer text, where verses appear, interpreter, full screen |
+| **Share** | Let people read along on their own phones, or put subtitles on a video stream |
 | **Save** | Save, copy or clear the text |
 
 In a smaller window some of these are in **Display**.
@@ -173,6 +175,70 @@ window. A real quick tunnel, for about a minute with a few readers, and on one r
 readers through a tunnel, a whole service through one, the relay on the internet, a real sound desk, and
 Windows, where the code only has been compiled.
 
+## Subtitles for OBS and other video programs
+
+Press **Share**, **Video and OBS**, then **Start subtitles**. From then on it starts with the app, and the links
+stay the same, until you press **Stop subtitles**. There are three ways to use them, also at the same time:
+
+- **On the picture, for everybody.** In OBS, press **+** under Sources, choose **Browser**, paste the link, and set
+  1920 × 1080. The page is see-through, with the last two lines at the bottom, and is empty when nobody
+  speaks. It works in any program that can show a web page on top of a picture, such as vMix. If OBS was open
+  first, press **Refresh** on the source. To change the look, use the source's Custom CSS, for example
+  `body { --size: 5vw; --lines: 3; --bottom: 10vh; --color: #ff0 }`.
+- **Closed captions, which viewers turn on and off.** In OBS 28 or newer, open **Tools, WebSocket Server Settings**, turn
+  the server on, press **Show Connect Info**, and copy the password into **Connect to OBS…**. OBS then puts the
+  captions inside the stream it sends (CEA-608), but only while it is streaming, not while it records.
+  They are plain letters without æ, which becomes ae.
+  - *Nimble Streamer* reads them from the stream it gets from OBS. To give web players ordinary subtitles, turn
+    on **Generate WebVTT subtitles from CEA-708** in WMSPanel, under Live Streams Settings.
+  - *YouTube* shows them when **Closed captions** is on in the stream's settings and set to **Embedded 608/708**, but not with
+    ultra-low latency.
+- **For another program or website.** The third address is a stream of server-sent events that any page or program
+  may read. Each line comes once, when it is finished, with times in seconds since listening began:
+
+  ```js
+  new EventSource('http://localhost:PORT/CODE/feed').onmessage = e => console.log(JSON.parse(e.data))
+  // { id: 16, start: 34.73, end: 38.12, text: "Gospel of John 3:16." }
+  ```
+
+  An event named `here` comes every 15 seconds, so that a program can tell silence from a broken line.
+
+Good to know:
+
+- A line in a video cannot be taken back, so words wait until they have settled. In our recordings a line came
+  about 2.3 seconds after it was said, and up to 3.5 with a strong accent. To line them up, delay the
+  picture and sound in OBS by as much.
+- **Pause** stops both the phones and the video. What was said before you started never goes out.
+- The links work on this computer and its network. The internet link for phones does not lead to them.
+- The password for OBS is kept in `obs.txt`, next to `relay.txt`. Treat it as a password.
+- With an interpreter, some nonsense from the other language can slip through in the first minute, before the
+  app knows the voices, and on video it cannot be taken back.
+
+**Tried:** the page in Chrome, and the closed captions with a stand-in for OBS made from its documentation. Not yet
+tried: OBS itself, Nimble, YouTube, and Windows.
+
+## Calmer text
+
+While somebody speaks, the app keeps improving the last sentences. For some people that makes the text hard to
+follow. Under **Display** on a computer, or **Menu** on a phone, choose how long the words wait: 1, 2, 4 or 6 seconds.
+Then they come that much later (and about half a second on top), and stay as they are.
+
+- What is certain already does not wait, so after a pause the text can come sooner.
+- A wrong word is still put right, but only when it is certain and has been so for a few seconds. A
+  comma alone never changes what is on screen. The saved text gets it all.
+- 2 seconds is a good start. Longer helps when the speaker has a strong accent, or two talk at once.
+- On a computer it goes for people's phones too (see **Share**). Verses at the side still come at once, and
+  subtitles for video have a wait of their own.
+
+Measured on recordings of 45 to 52 seconds, as the number of times something on screen was rewritten:
+
+| | Off | 1 s | 2 s | 4 s |
+|---|---|---|---|---|
+| Clear English | 16 | 0 | 0 | 0 |
+| Norwegian | 30 | 1 | 1 | 1 |
+| English with a strong accent | 46 | 5 | 4 | 3 |
+| An interpreter who talks at the same time as the speaker | 93 | 16 | 10 | 7 |
+
 ## With an interpreter
 
 Turn on **When someone interprets, show only the English** (under **Display** on a computer, **Menu** on
@@ -191,7 +257,8 @@ instead.
 
 ## Add the NKJV or another Bible
 
-The KJV, BSB and WEB are included, and the Norwegian Bible of 1930. The NKJV is under copyright, so it is not. If you have a licensed
+The KJV, BSB and WEB are included. The Norwegian Bible of 1930 is not in this repository, because nobody has confirmed that it may be
+copied. To use it, save it as `NB1930.txt`. The NKJV is under copyright, so it is not included either. If you have a licensed
 copy, save it as plain text named `NKJV.txt`, one verse to a line:
 
 ```
@@ -228,13 +295,20 @@ blood test
 `norwegian.blood` knows Norwegian numbers, books and Bible words, `translator.blood` translates,
 `session.blood` finds verses and repairs words, `view.blood` draws.
 `share.blood` decides what readers get and `link.blood` sends it; the page they read is `assets/viewer.html`,
-and `relay/` holds the relay with its own checks. `native/` holds the small C layer for sound and the speech engine. `phone.blood` runs the same
+and `relay/` holds the relay with its own checks.
+`subtitles.blood` cuts finished lines for video, `video.blood` keeps them apart from what phones get, `obs.blood` talks to OBS, and
+`assets/subtitles.html` is the page for the picture. `native/` holds the small C layer for sound and the speech engine. `phone.blood` runs the same
 core on phones: text commands in, a JSON picture of the screen out. The screens themselves are in
 `phone/android` (Java) and `phone/ios` (SwiftUI).
 
 `--play talk.wav` plays a recording into the app at normal speed, `--example` shows a sample service,
 and `--cpu` keeps the speech engine off the graphics chip. `--share` starts sharing at once, and
 `--settings FILE` and `--relay FILE` use other files than your own. `--share` opens no tunnel unless
-`--tunnel FILE` says which cloudflared to use; a script that behaves like it will do.
+`--tunnel FILE` says which cloudflared to use; a script that behaves like it will do. `--video` starts the
+subtitles at once, and `--obs FILE` holds another password for OBS.
 
-See [LICENCES.md](LICENCES.md).
+## Licence
+
+Church Captions is not open source. You may test it for free for less than 32 days. Any other use of the app or the
+code costs US$100, paid once: see [LICENSE.md](LICENSE.md) and [PAID-LICENCE.md](PAID-LICENCE.md). The parts made by
+others keep their own licences: see [LICENCES.md](LICENCES.md).

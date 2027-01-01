@@ -40,8 +40,8 @@ New-Item -ItemType Directory -Force "$out\engine", "$out\bibles", "$out\models" 
 tar -xzf $archive -C "$out\engine" --strip-components 1
 if ($LASTEXITCODE -ne 0) { throw 'Could not unpack the speech engine.' }
 Copy-Item -Force assets\bibles\*.txt "$out\bibles"
-Copy-Item -Force assets\viewer.html $out
-Copy-Item -Force LICENCES.md, assets\cloudflared-licence.txt $out
+Copy-Item -Force assets\viewer.html, assets\subtitles.html $out
+Copy-Item -Force LICENSE.md, PAID-LICENCE.md, LICENCES.md, assets\cloudflared-licence.txt $out
 Copy-Item -Force $tunnel $out
 Copy-Item -Force $models "$out\models"
 # Microsoft's C runtime, which a clean Windows may not have.

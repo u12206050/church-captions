@@ -1,0 +1,35 @@
+/// Subtitles for a video stream or a big screen: a see-through page for programs such as OBS, finished
+/// lines for any other program, and closed captions inside the stream (see `obs.blood`).
+/// `assets/subtitles.html` is the page. `link.blood` carries it all out.
+namespace captions.video
+
+pub struct Video {
+    pub on: bool = false
+    /// What was said before it began, or during a pause, stays out.
+    pub text: captions.share.Share = captions.share.Share {}
+    /// The page, for a program on this computer and for one on another ("" when not on a network).
+    pub here: str = ""
+    pub near: str = ""
+    /// How many programs have the page or the lines open.
+    pub watching: u64 = 0
+    pub obs: captions.obs.Obs = captions.obs.Obs {}
+    cutter: captions.subtitles.Cutter = captions.subtitles.Cutter {}
+}
+
+/// Starts with what is said from now on.
+pub fn Video.begin(mut v: Video, x: captions.session.Session) {
+    v.on = true
+    v.text.begin(x)
+    v.cutter.forget()
+    let w = x.transcript.words
+    if !w.is_empty() { v.cutter.skip(w[w.len() - 1].t1) }
+}
+
+/// The transcript was cleared.
+pub fn Video.forget(mut v: Video) { v.text.forget(); v.cutter.forget() }
+
+/// The lines that are ready to go out.
+pub fn Video.lines(mut v: Video, t: captions.transcript.Transcript, now: u64) -> Vec<captions.subtitles.Line> {
+    let text = v.text
+    v.cutter.cut(t, now, { at => text.hidden(at) })
+}

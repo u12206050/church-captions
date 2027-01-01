@@ -9,21 +9,31 @@ pub extern service Net {
     fn next(mut out: [u8]) -> i64 = "cc_link_next"
     fn close(wait_ms: i32) = "cc_link_close"
     fn stay_awake(on: i32) = "cc_stay_awake"
-    fn local_start(code: [u8], page: [u8]) -> i32 = "cc_local_start"
+    fn local_start(room: i32, code: [u8], page: [u8], port: i32) -> i32 = "cc_local_start"
     fn local_tell(change: [u8], whole: [u8]) = "cc_local_tell"
-    fn local_viewers(tunnel: i32) -> i32 = "cc_local_viewers"
+    fn local_feed(line: [u8]) = "cc_local_feed"
+    fn local_viewers(room: i32, tunnel: i32) -> i32 = "cc_local_viewers"
     fn local_inner() -> i32 = "cc_local_inner"
-    fn local_stop() = "cc_local_stop"
+    fn local_stop(room: i32) = "cc_local_stop"
     fn local_address(mut out: [u8]) -> u64 = "cc_local_address"
     fn tunnel_tool(mut out: [u8]) -> u64 = "cc_tunnel_tool"
     fn tunnel_start(tool: [u8], port: i32) -> i32 = "cc_tunnel_start"
     fn tunnel_read(mut out: [u8]) -> i64 = "cc_tunnel_read"
     fn tunnel_stop() = "cc_tunnel_stop"
+    fn obs_open(host: [u8], port: i32) = "cc_obs_open"
+    fn obs_state() -> i32 = "cc_obs_state"
+    fn obs_send(text: [u8]) -> i32 = "cc_obs_send"
+    fn obs_next(mut out: [u8]) -> i64 = "cc_obs_next"
+    fn obs_close() = "cc_obs_close"
 }
+
+/// The rooms of the web server on this computer.
+const PHONES: i32 = 0
+const VIDEO: i32 = 1
 
 /// Times are in milliseconds.
 pub struct Link {
-    /// The port of the page on the church Wi-Fi, -1 when it could not start.
+    /// The port of the pages on this computer, -1 when they could not start.
     port: i32 = -1
     /// Failed tries to reach the relay in a row, and when to try again.
     tries: u64 = 0
@@ -34,6 +44,8 @@ pub struct Link {
     /// The relay needs everything, not only what changed.
     whole: bool = false
     looked: u64 = 0
+    /// The same for the address of the page for video.
+    placed: u64 = 0
     next: u64 = 0
     /// Another cloudflared than the one installed, for trying things out.
     pub tool: str = ""
@@ -62,11 +74,31 @@ const SETTLES: u64 = 10000
 /// If cloudflared puts "connected" in other words one day, its address is shown after this.
 const SURELY: u64 = 20000
 
+const ENDED: str = "{\"all\":true,\"s\":\"ended\"}"
+
+/// Opens a room of the web server. Its address stays the same as long as the port is free.
+priv fn Link.open(mut l: Link, mut a: captions.app.App, room: i32, code: str, page: str) needs { Net } {
+    l.port = if page.is_empty() { -1 } else { Net.local_start(room, code, page, a.settings.port) }
+    if l.port > 0 && l.port != a.settings.port { a.settings.port = l.port; a.orders.push(.SaveSettings) }
+}
+
+/// The address of this computer on the network, "" when it is not on one.
+priv fn address() -> str needs { Net } {
+    let raw: [u8; 32] = [0; 32]
+    let n = Net.local_address(mut raw)
+    (raw[0..n].to_str() ?? "").clone()
+}
+
 /// Starts sharing what is said from now on. `page` is what the church Wi-Fi serves.
 pub fn Link.start(mut l: Link, mut a: captions.app.App, page: str, now: u64) needs { Net } {
     l.stop(mut a)
-    l = Link { port: if page.is_empty() { -1 } else { Net.local_start(a.share.code, page) }, tool: l.tool.clone() }
+    l = Link { tool: l.tool.clone() }
+    let code = a.share.code.clone()
+    l.open(mut a, PHONES, code, page)
+    a.share.on = true
     a.share.begin(a.session)
+    // Something private is being said.
+    if a.video.on && a.video.text.paused { a.share.pause(a.session) }
     Net.stay_awake(1)
     l.connect(mut a.share, now)
 }
@@ -74,10 +106,10 @@ pub fn Link.start(mut l: Link, mut a: captions.app.App, page: str, now: u64) nee
 pub fn Link.stop(mut _l: Link, mut a: captions.app.App) needs { Net } {
     if !a.share.on { return }
     let end = "{\"s\":\"ended\"}"
-    Net.local_tell(end, "{\"all\":true,\"s\":\"ended\"}")
+    Net.local_tell(end, ENDED)
     let _ = Net.send(end)
     Net.close(800)
-    Net.local_stop()
+    Net.local_stop(PHONES)
     Net.tunnel_stop()
     Net.stay_awake(0)
     a.share.on = false
@@ -87,6 +119,29 @@ pub fn Link.stop(mut _l: Link, mut a: captions.app.App) needs { Net } {
     a.share.moved = false
     a.share.online_readers = 0
     a.share.church_readers = 0
+}
+
+/// Starts the subtitles for video with what is said from now on.
+pub fn Link.start_video(mut l: Link, mut a: captions.app.App, page: str, now: u64) needs { Net } {
+    l.stop_video(mut a)
+    let code = a.settings.stage.clone()
+    l.open(mut a, VIDEO, code, page)
+    if l.port < 0 { return }
+    a.video.here = "http://localhost:${l.port}/$code"
+    a.video.near = ""
+    a.video.begin(a.session)
+    if a.share.on && a.share.paused { a.video.text.pause(a.session) }
+    l.placed = 0
+    a.video.obs.connect(now)
+}
+
+pub fn Link.stop_video(mut _l: Link, mut a: captions.app.App) needs { Net } {
+    if !a.video.on { return }
+    Net.local_stop(VIDEO)
+    a.video.obs.stop()
+    a.video.on = false
+    a.video.text.paused = false
+    a.video.watching = 0
 }
 
 /// Connects to the relay, dropping the connection there was.
@@ -104,22 +159,41 @@ pub fn Link.connect(mut l: Link, mut s: captions.share.Share, now: u64) needs { 
 pub fn Link.tick(mut l: Link, mut a: captions.app.App, now: u64) -> bool needs { Net } {
     if now < l.next { return false }
     l.next = now + EVERY
-    if !a.share.on { return l.look_for_tool(mut a, now) }
+    let status = if a.waiting() { "interpreter" } else if a.status is .Listening { "live" } else { "waiting" }
+    let changed = if a.share.on { l.phones(mut a, status, now) } else { l.look_for_tool(mut a, now) }
+    if a.video.on && l.video(mut a, now) { changed = true }
+    changed
+}
+
+priv fn Link.phones(mut l: Link, mut a: captions.app.App, status: str, now: u64) -> bool needs { Net } {
     let before = (a.share.online, a.share.readers(), a.share.church.clone(), a.share.tunnel.clone())
     if now >= l.looked {
         l.looked = now + 3000
-        let raw: [u8; 32] = [0; 32]
-        let n = Net.local_address(mut raw)
-        let ip = raw[0..n].to_str() ?? ""
+        let ip = address()
         a.share.church = if ip.is_empty() || l.port < 0 { "" } else { "http://$ip:${l.port}/${a.share.code}" }
     }
-    let status = if a.waiting() { "interpreter" } else if a.status is .Listening { "live" } else { "waiting" }
     let news = a.share.news(a.session, a.translation(), captions.view.naming_people(a), status)
     if !news.is_empty() { Net.local_tell(news, a.share.whole()) }
-    a.share.church_readers = Net.local_viewers(0).to_u64()
-    if a.share.by_tunnel() { a.share.online_readers = Net.local_viewers(1).to_u64(); l.listen(mut a.share, now) } else { l.online(mut a.share, news, now) }
+    a.share.church_readers = Net.local_viewers(PHONES, 0).to_u64()
+    if a.share.by_tunnel() { a.share.online_readers = Net.local_viewers(PHONES, 1).to_u64(); l.listen(mut a.share, now) } else { l.online(mut a.share, news, now) }
     if a.share.moved && before.3.is_empty() && !a.share.tunnel.is_empty() { a.say(a.t("The internet link is new. Please send it again.", "Internettlenken er ny. Send den på nytt."), now) }
     before.0 != a.share.online || before.1 != a.share.readers() || before.2 != a.share.church || before.3 != a.share.tunnel
+}
+
+priv fn Link.video(mut l: Link, mut a: captions.app.App, now: u64) -> bool needs { Net } {
+    let before = (a.video.watching, a.video.obs.state, a.video.obs.streaming, a.video.near.clone())
+    if now >= l.placed {
+        l.placed = now + 3000
+        let ip = address()
+        a.video.near = if ip.is_empty() { "" } else { "http://$ip:${l.port}/${a.settings.stage}" }
+    }
+    for line in a.video.lines(a.session.transcript, now) {
+        Net.local_feed(line.to_json())
+        a.video.obs.show(line.text, now)
+    }
+    a.video.obs.tick(now)
+    a.video.watching = Net.local_viewers(VIDEO, 0).to_u64()
+    before.0 != a.video.watching || before.1 != a.video.obs.state || before.2 != a.video.obs.streaming || before.3 != a.video.near
 }
 
 /// Whether cloudflared is there, which the sheet says before sharing starts.

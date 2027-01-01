@@ -5,6 +5,7 @@
 namespace captions.transcript
 
 /// One word with the time it was spoken, in milliseconds since listening began.
+@derive(Eq)
 pub struct Word {
     pub text: str
     pub t0: i64
@@ -30,6 +31,7 @@ pub struct Written {
 }
 
 /// The translation of one sentence, found again by when it began.
+@derive(Eq)
 pub struct Piece {
     pub t0: i64
     pub source: str
@@ -103,6 +105,9 @@ pub fn Transcript.clear(mut t: Transcript) {
     let now = t.language_at(std.i64.MAX)
     t.spoken = [(std.i64.MIN, now)]
 }
+
+/// An empty transcript whose paragraphs are told from those of every other `turn`.
+pub fn numbered(turn: u64) -> Transcript { Transcript { revs: turn << 32 } }
 
 pub fn Transcript.is_empty(t: Transcript) -> bool { t.words.is_empty() }
 
@@ -299,7 +304,14 @@ pub fn Transcript.rename(mut t: Transcript, speaker: u64, name: str) {
 
 /// Gives one paragraph to a person by name: an existing one, or somebody new.
 pub fn Transcript.reassign(mut t: Transcript, paragraph: u64, name: str) {
-    if paragraph >= t.paragraphs.len() || name.trim().is_empty() { return }
+    if paragraph >= t.paragraphs.len() { return }
+    let p = t.paragraphs[paragraph]
+    t.hand_over(t.words[p.from].t0, t.words[p.to - 1].t0, name)
+}
+
+/// The same with everything that was said from `t0` to `t1`.
+pub fn Transcript.hand_over(mut t: Transcript, t0: i64, t1: i64, name: str) {
+    if name.trim().is_empty() { return }
     let who: u64 = 0
     for i in 1..std.num.max(t.names.len(), 1) { if who == 0 && t.name(i) == name.trim() { who = i } }
     for i in 1..9u64 { if who == 0 && t.name(i) == name.trim() { who = i } }
@@ -309,10 +321,8 @@ pub fn Transcript.reassign(mut t: Transcript, paragraph: u64, name: str) {
         while t.names.len() <= who { t.names.push("") }
         t.names[who] = name.trim().clone()
     }
-    let p = t.paragraphs[paragraph]
-    let span = Turn { speaker: who, t0: t.words[p.from].t0, t1: t.words[p.to - 1].t0 }
-    t.fixed.push(span)
-    for i in p.from..p.to { t.words[i].speaker = who }
+    t.fixed.push(Turn { speaker: who, t0, t1 })
+    for w in mut t.words { if w.t0 >= t0 && w.t0 <= t1 { w.speaker = who } }
     t.reflow(0)
 }
 
@@ -364,7 +374,7 @@ priv fn Transcript.redo(mut t: Transcript) {
     t.reflow(0)
 }
 
-priv fn Transcript.foreign(t: Transcript, word: u64) -> bool {
+pub fn Transcript.foreign(t: Transcript, word: u64) -> bool {
     !t.untranslated && t.language_at(t.words[word].t0) != t.shown
 }
 
@@ -372,7 +382,7 @@ priv fn Transcript.foreign(t: Transcript, word: u64) -> bool {
 const SENTENCE: u64 = 45
 
 /// Where the sentence that begins at word `i` ends.
-priv fn Transcript.sentence_end(t: Transcript, i: u64, limit: u64) -> u64 {
+pub fn Transcript.sentence_end(t: Transcript, i: u64, limit: u64) -> u64 {
     let k = i
     while k < limit {
         k += 1
@@ -428,6 +438,59 @@ pub fn Transcript.shown_from(t: Transcript, from: u64, to: u64) -> str {
     if out.is_empty() { "…" } else { out }
 }
 
+/// A word as subtitles take it: one that is spoken, or one of a translated sentence.
+pub struct Bit {
+    pub t0: i64
+    pub t1: i64
+    pub text: str
+    pub ends: bool
+    /// Nothing will change it any more.
+    pub firm: bool
+    pub translated: bool = false
+}
+
+/// The words after `at`, without those that began at a moment that is `hidden`. Of a sentence that is
+/// translated they come all at once, when it has ended and its translation is there.
+pub fn Transcript.bits_after(t: Transcript, at: i64, hidden: |i64| -> bool) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let i = t.words.len()
+    // By their middle: when a word is heard again, its edges move a little.
+    while i > 0 && (t.words[i - 1].t0 + t.words[i - 1].t1) / 2 > at { i -= 1 }
+    if i < t.words.len() && t.foreign(i) {
+        // From the beginning of its sentence.
+        while i > 0 && t.foreign(i - 1) && !ends_sentence(t.words[i - 1].text) && t.words[i - 1].t0 >= at { i -= 1 }
+    }
+    let n = t.words.len()
+    while i < n {
+        let w = t.words[i]
+        if w.hidden { i += 1; continue }
+        if !t.foreign(i) {
+            let last = i
+            while last + 1 < n && t.words[last + 1].hidden { last += 1 }
+            if !hidden(w.t0) { out.push(Bit { t0: w.t0, t1: t.words[last].t1, text: if w.written.is_empty() { w.text.clone() } else { w.written.clone() }, ends: ends_sentence(t.words[last].text), firm: last < t.settled }) }
+            i = last + 1
+            continue
+        }
+        let end = t.sentence_end(i, n)
+        if end == n && end > t.settled && !ends_sentence(t.words[n - 1].text) { break }
+        let .Some(p) = t.piece(w.t0, t.source(i, end)) else { break }
+        if !p.1 { break }
+        let secret = false
+        for k in i..end { if hidden(t.words[k].t0) { secret = true } }
+        let (t0, t1) = (w.t0, t.words[end - 1].t1)
+        let words = t.pieces[p.0].text.split(" ").filter({ x => !x.is_empty() })
+        let many = std.num.max(words.len(), 1).to_i64()
+        for k in 0..words.len() {
+            if secret { break }
+            // About when it would have been said.
+            let j = k.to_i64()
+            out.push(Bit { t0: t0 + (t1 - t0) * j / many, t1: t0 + (t1 - t0) * (j + 1) / many, text: words[k].clone(), ends: k + 1 == words.len(), firm: end <= t.settled, translated: true })
+        }
+        i = end
+    }
+    out
+}
+
 /// The next sentence to translate: the one being spoken if `live`, else the newest that has ended
 /// and is not translated yet.
 pub fn Transcript.to_translate(mut t: Transcript, live: bool) -> Option<Job> {
@@ -471,6 +534,42 @@ pub fn Transcript.translated_to(mut t: Transcript, j: Job, text: str) {
         let now = t.shown_from(from, to)
         if now != t.paragraphs[k].text { t.revs += 1; t.paragraphs[k].rev = t.revs; t.paragraphs[k].text = move now }
     }
+}
+
+/// Goes up with every change.
+pub fn Transcript.revision(t: Transcript) -> u64 { t.revs }
+
+/// The translation of the sentence `from..to`, when it is of these very words.
+pub fn Transcript.exact(t: Transcript, from: u64, to: u64) -> Option<Piece> {
+    let .Some(p) = t.piece(t.words[from].t0, t.source(from, to)) else { return .None }
+    if p.1 { .Some(t.pieces[p.0].clone()) } else { .None }
+}
+
+/// Becomes the first `many` words of `t` and `rest` after them, with everything else as in `t` and the
+/// translations in `more` as well. True when that changed anything.
+pub fn Transcript.become(mut s: Transcript, t: Transcript, many: u64, settled: u64, move rest: Vec<Word>, more: Vec<Piece>) -> bool {
+    let n = many + rest.len()
+    let i: u64 = 0
+    while i < n && i < s.words.len() && s.words[i] == (if i < many { t.words[i] } else { rest[i - many] }) { i += 1 }
+    let all = s.shown != t.shown || s.untranslated != t.untranslated || s.names != t.names || s.spoken != t.spoken
+    let pieces = t.pieces.clone()
+    for p in more { if !pieces.any({ x => x.source == p.source && x.t0 == p.t0 }) { pieces.push(p.clone()) } }
+    pieces.sort_by_key({ p => p.t0 })
+    let news = pieces != s.pieces
+    s.settled = settled
+    if i == n && n == s.words.len() && !all && !news { return false }
+    s.words.truncate(i)
+    for k in i..n { s.words.push(if k < many { t.words[k].clone() } else { rest[k - many].clone() }) }
+    s.pieces = move pieces
+    if all { s.shown = t.shown; s.untranslated = t.untranslated; s.names = t.names.clone(); s.spoken = t.spoken.clone() }
+    if all || i < n || s.paragraphs.is_empty() || s.paragraphs[s.paragraphs.len() - 1].to != n { s.reflow(if all { 0 } else { i }) }
+    if news {
+        for k in 0..s.paragraphs.len() {
+            let text = s.shown_from(s.paragraphs[k].from, s.paragraphs[k].to)
+            if text != s.paragraphs[k].text { s.revs += 1; s.paragraphs[k].rev = s.revs; s.paragraphs[k].text = move text }
+        }
+    }
+    true
 }
 
 /// Everybody heard or named so far.

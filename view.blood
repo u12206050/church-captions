@@ -148,14 +148,15 @@ fn source_label(a: captions.app.App, width: f32) -> str {
 
 fn share_label(a: captions.app.App, width: f32) -> str {
     let n = a.share.readers()
-    if !a.share.on { a.t("Share", "Del") } else if a.share.paused { a.t("Paused", "Pause") } else if width < ROOMY { "● $n" } else { a.t("● Sharing · $n", "● Deler · $n") }
+    if a.paused() { return a.t("Paused", "Pause") }
+    if !a.share.on { if a.video.on { a.t("● Subtitles", "● Teksting") } else { a.t("Share", "Del") } } else if width < ROOMY { "● $n" } else { a.t("● Sharing · $n", "● Deler · $n") }
 }
 
 fn fit(a: captions.app.App, width: f32) -> Fit {
     // The edges, Start and the two sizes are always there.
     let left = width - 32.0 - 135.0 - 128.0 - taken(source_label(a, width)) - taken(a.t("Display", "Visning"))
     // Always on show while sharing, so nobody forgets that others are reading along.
-    let on = a.share.on
+    let on = a.share.on || a.video.on
     if on { left -= taken(share_label(a, width)) }
     let meter = take(mut left, 100.0)
     let languages = take(mut left, taken(languages(a)))
@@ -184,9 +185,11 @@ fn bar(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
             v.describe_label(a.t("Bigger text", "Større tekst"))
         }
         if f.share {
-            button(mut v, p, "share", share_label(a, width), a.share.on, .Hug, .Open { sheet: .Share })
+            button(mut v, p, "share", share_label(a, width), a.share.on || a.video.on, .Hug, .Open { sheet: if a.video.on && !a.share.on { .Video } else { .Share } })
             let n = a.share.readers()
-            if a.share.on { v.describe_label(if a.share.paused { a.t("Sharing is paused", "Delingen har pause") } else { a.t("Sharing. ${people(a, n)} reading.", "Deler. ${people(a, n)} leser.") }) }
+            if a.paused() { v.describe_label(a.t("Sharing is paused", "Delingen har pause")) }
+            else if a.share.on { v.describe_label(a.t("Sharing. ${people(a, n)} reading.", "Deler. ${people(a, n)} leser.")) }
+            else if a.video.on { v.describe_label(a.t("Subtitles for video are on", "Teksting til video er på")) }
         }
         button(mut v, p, "display", a.t("Display", "Visning"), false, .Hug, .Open { sheet: .Display })
         if f.save { button(mut v, p, "transcript", a.t("Save", "Lagre"), false, .Hug, .Open { sheet: .Transcript }) }
@@ -254,7 +257,7 @@ fn notice(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
 // ---- transcript ----
 
 fn transcript(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
-    let t = a.session.transcript
+    let t = a.session.text()
     v.stack("transcript", ui.Box.fill()) { mut v =>
         if t.is_empty() && !a.waiting() { empty(a, p, mut v) }
         else {
@@ -298,26 +301,26 @@ fn waiting(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>, si
 /// Only worth naming people once there is more than one, or one has a name.
 pub fn naming_people(a: captions.app.App) -> bool {
     if !a.settings.speakers { return false }
-    a.session.transcript.voices() > 1 || a.session.transcript.paragraphs.any({ x => !a.session.transcript.given_name(x.speaker).is_empty() })
+    a.session.text().voices() > 1 || a.session.text().paragraphs.any({ x => !a.session.text().given_name(x.speaker).is_empty() })
 }
 
 /// A speaker's name, which opens the naming sheet.
 fn speaker(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>, index: u64, size: f32, w: ui.Sizing, hint: bool = true) {
-    let who = a.session.transcript.paragraphs[index].speaker
-    let name = a.session.transcript.name(who)
+    let who = a.session.text().paragraphs[index].speaker
+    let name = a.session.text().name(who)
     let st = v.style(ui.Style {
         color: .Some(p.accent), hover_bg: .Some(p.hover), radius: 8.0
         bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, if hint { 6.0 } else { 0.0 })
         font: ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD }
     })
     // Say what a press does until the person has a name.
-    let known = !a.session.transcript.given_name(who).is_empty()
+    let known = !a.session.text().given_name(who).is_empty()
     v.button_box("who", if known || !hint { name } else { a.t("$name – add name", "$name – legg til navn") }, w, .Hug, st, .Name { speaker: who, paragraph: index })
     v.describe_label(if known { a.t("$name. Change the name", "$name. Endre navnet") } else { a.t("$name. Add a name", "$name. Legg til et navn") })
 }
 
 fn latest(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
-    let t = a.session.transcript
+    let t = a.session.text()
     let size = a.settings.points()
     let st = v.style(para(p, size, a.settings.bold))
     let names = naming_people(a)
@@ -343,12 +346,12 @@ fn latest(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
 /// A long service has hundreds of paragraphs, and only the last one or two are ever moving.
 fn stamp(a: captions.app.App, i: u64, heading: bool) -> u64 {
     let s = a.settings
-    let x = a.session.transcript.paragraphs[i]
+    let x = a.session.text().paragraphs[i]
     let n = x.rev * 131 + s.size
     n = n * 4 + match s.colours { .Dark => 0, .Light => 1, .WhiteOnBlack => 2, .YellowOnBlack => 3 }
     n = n * 8 + if s.bold { 1 } else { 0 } + if heading { 2 } else { 0 } + if s.verses is .Inside { 4 } else { 0 }
     if s.verses is .Inside {
-        let t = a.session.transcript
+        let t = a.session.text()
         n = n * 16 + a.translation()
         for c in a.session.verses {
             if c.t1 >= t.words[x.from].t0 && c.t1 <= t.words[x.to - 1].t1 {
@@ -361,7 +364,7 @@ fn stamp(a: captions.app.App, i: u64, heading: bool) -> u64 {
 }
 
 fn paragraphs(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
-    let t = a.session.transcript
+    let t = a.session.text()
     let size = a.settings.points()
     let names = naming_people(a)
     let pad = v.style(ui.Style { pad: ui.Insets.xy(36.0, 24.0) })
@@ -384,7 +387,7 @@ fn paragraphs(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>)
 }
 
 fn full_page(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
-    let t = a.session.transcript
+    let t = a.session.text()
     let size = a.settings.points()
     let names = naming_people(a)
     let pad = v.style(ui.Style { pad: ui.Insets.xy(20.0, 14.0) })
@@ -414,7 +417,7 @@ fn full_page(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) 
 
 /// Verses quoted under the paragraph they were read in.
 fn inside(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>, paragraph: u64, size: f32) {
-    let t = a.session.transcript
+    let t = a.session.text()
     let x = t.paragraphs[paragraph]
     let (t0, t1) = (t.words[x.from].t0, t.words[x.to - 1].t1)
     for i in 0..a.session.verses.len() {
@@ -575,7 +578,8 @@ fn sheets(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
         .Languages => sheet(p, mut v, a.t("Languages", "Språk")) { mut v => languages_sheet(a, p, mut v) }
         .Display => sheet(p, mut v, a.t("Display", "Visning")) { mut v => display_sheet(a, p, mut v) }
         .Transcript => sheet(p, mut v, a.t("Transcript", "Teksten")) { mut v => transcript_sheet(a, p, mut v) }
-        .Share => sheet(p, mut v, a.t("Share with phones", "Del med telefoner")) { mut v => share_sheet(a, p, mut v) }
+        .Share => sheet(p, mut v, a.t("Share", "Del")) { mut v => if !a.renewing && !a.coding { ways(a, p, mut v) }; share_sheet(a, p, mut v) }
+        .Video => sheet(p, mut v, if a.obs_asking { a.t("Closed captions through OBS", "Teksting gjennom OBS") } else { a.t("Share", "Del") }) { mut v => if a.obs_asking { obs_page(a, p, mut v) } else { ways(a, p, mut v); video_sheet(a, p, mut v) } }
     }
 }
 
@@ -583,8 +587,8 @@ fn name_sheet(a: captions.app.App, n: captions.app.Naming, p: Palette, mut v: ui
     v.key(.Enter, ui.Mods {}, .NameSave)
     let spec = field(p, mut v, n.text)
     v.field("name", a.t("Type a name, such as Pastor John", "Skriv et navn, for eksempel Pastor Johan"), n.text, spec, { move text => captions.app.Msg.NameTyped { text: move text } })
-    let here = a.session.transcript.name(n.speaker)
-    let others = a.session.transcript.people().filter({ x => x != here })
+    let here = a.session.text().name(n.speaker)
+    let others = a.session.text().people().filter({ x => x != here })
     if !others.is_empty() {
         label(mut v, p, "or", a.t("Or somebody already heard:", "Eller en du alt har hørt:"), SMALL, false)
         v.col("people", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
@@ -640,16 +644,20 @@ fn choice(mut v: ui.View<captions.app.Msg>, p: Palette, key: str, title: str, bo
 fn display_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
     let s = a.settings
     let f = fit(a, v.width())
-    let needs = 586.0 + (if f.layouts { 0.0 } else { 94.0 }) + (if f.languages && f.share { 0.0 } else { 62.0 })
-    rows(mut v, needs, v.height() - 200.0) { mut v =>
+    // How many sentences there are to choose only matters where only the last ones are shown.
+    let latest = s.layout is .Latest
+    let needs = 542.0 + (if latest { TAP + 14.0 } else { 0.0 }) + (if f.layouts { 0.0 } else { 94.0 }) + (if f.languages && f.share { 0.0 } else { 62.0 })
+    rows(mut v, needs, v.height() - 196.0) { mut v =>
         if !f.layouts { choice(mut v, p, "layout", a.t("Layout", "Oppsett")) { mut v => layouts(a, p, mut v, .Fill) } }
-        choice(mut v, p, "colours", a.t("Colours", "Farger")) { mut v =>
-            button(mut v, p, "dark", a.t("Dark", "Mørk"), s.colours is .Dark, .Fill, .Colours { to: .Dark })
-            button(mut v, p, "light", a.t("Light", "Lys"), s.colours is .Light, .Fill, .Colours { to: .Light })
-        }
-        v.row("contrast", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
-            button(mut v, p, "white", a.t("White on black", "Hvitt på svart"), s.colours is .WhiteOnBlack, .Fill, .Colours { to: .WhiteOnBlack })
-            button(mut v, p, "yellow", a.t("Yellow on black", "Gult på svart"), s.colours is .YellowOnBlack, .Fill, .Colours { to: .YellowOnBlack })
+        v.col("colouring", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            choice(mut v, p, "colours", a.t("Colours", "Farger")) { mut v =>
+                button(mut v, p, "dark", a.t("Dark", "Mørk"), s.colours is .Dark, .Fill, .Colours { to: .Dark })
+                button(mut v, p, "light", a.t("Light", "Lys"), s.colours is .Light, .Fill, .Colours { to: .Light })
+            }
+            v.row("contrast", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                button(mut v, p, "white", a.t("White on black", "Hvitt på svart"), s.colours is .WhiteOnBlack, .Fill, .Colours { to: .WhiteOnBlack })
+                button(mut v, p, "yellow", a.t("Yellow on black", "Gult på svart"), s.colours is .YellowOnBlack, .Fill, .Colours { to: .YellowOnBlack })
+            }
         }
         choice(mut v, p, "text", a.t("Text", "Tekst")) { mut v =>
             button(mut v, p, "smaller", a.t("A −   Smaller", "A −   Mindre"), false, .Fill, .Smaller)
@@ -657,20 +665,27 @@ fn display_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Ms
             button(mut v, p, "bold", if s.bold { a.t("☑  Bold", "☑  Fet") } else { a.t("☐  Bold", "☐  Fet") }, false, .Fill, .Bold)
             v.describe_switch(s.bold)
         }
-        choice(mut v, p, "sentences", a.t("Sentences in “Latest”: ${s.sentences}", "Setninger i «Siste»: ${s.sentences}")) { mut v =>
-            button(mut v, p, "fewer", a.t("−   Fewer", "−   Færre"), false, .Fill, .FewerSentences)
-            button(mut v, p, "more", a.t("+   More", "+   Flere"), false, .Fill, .MoreSentences)
+        if latest {
+            v.row("sentences", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                label(mut v, p, "title", a.t("Sentences: ${s.sentences}", "Setninger: ${s.sentences}"), SMALL, true)
+                button(mut v, p, "fewer", a.t("−   Fewer", "−   Færre"), false, .Fill, .FewerSentences)
+                button(mut v, p, "more", a.t("+   More", "+   Flere"), false, .Fill, .MoreSentences)
+            }
+        }
+        choice(mut v, p, "wait", a.t("Calmer text: words come a little later, and then stay put", "Roligere tekst: ordene kommer litt senere, og står så i ro")) { mut v =>
+            for n in [0u64, 1, 2, 4, 6] {
+                button(mut v, p, "wait$n", if n == 0 { a.t("Off", "Av") } else { "$n s" }, s.wait == n, .Fill, .Wait { seconds: n })
+                v.describe_label(if n == 0 { a.t("Calmer text is off", "Roligere tekst er av") } else if n == 1 { a.t("Wait 1 second", "Vent 1 sekund") } else { a.t("Wait $n seconds", "Vent $n sekunder") })
+            }
         }
         choice(mut v, p, "verses", a.t("Bible verses", "Bibelvers")) { mut v =>
             button(mut v, p, "side", a.t("At the side", "Ved siden av"), s.verses is .Side, .Fill, .Verses { to: .Side })
             button(mut v, p, "inside", a.t("In the text", "I teksten"), s.verses is .Inside, .Fill, .Verses { to: .Inside })
             button(mut v, p, "off", a.t("Hidden", "Skjult"), s.verses is .Off, .Fill, .Verses { to: .Off })
         }
-        choice(mut v, p, "interpreter", a.t("When someone interprets", "Når noen tolker")) { mut v =>
-            let only = a.t("Show only ${s.spoken.called(a.settings.shown)}", "Vis bare ${s.spoken.called(a.settings.shown)}")
-            button(mut v, p, "english", if s.english_only { "☑  $only" } else { "☐  $only" }, false, .Fill, .EnglishOnly)
-            v.describe_switch(s.english_only)
-        }
+        let only = a.t("When someone interprets, show only ${s.spoken.called(a.settings.shown)}", "Når noen tolker, vis bare ${s.spoken.called(a.settings.shown)}")
+        button(mut v, p, "english", if s.english_only { "☑  $only" } else { "☐  $only" }, false, .Fill, .EnglishOnly)
+        v.describe_switch(s.english_only)
         choice(mut v, p, "more", a.t("More", "Mer")) { mut v =>
             button(mut v, p, "speakers", if s.speakers { a.t("☑  Speaker names", "☑  Navn") } else { a.t("☐  Speaker names", "☐  Navn") }, false, .Fill, .Speakers)
             v.describe_switch(s.speakers)
@@ -681,7 +696,7 @@ fn display_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Ms
         if !f.languages || !f.share {
             v.row("others", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
                 if !f.languages { button(mut v, p, "languages", a.t("Languages…", "Språk…"), false, .Fill, .Open { sheet: .Languages }) }
-                if !f.share { button(mut v, p, "share", a.t("Share with phones…", "Del med telefoner…"), false, .Fill, .Open { sheet: .Share }) }
+                if !f.share { button(mut v, p, "share", a.t("Share…", "Del…"), false, .Fill, .Open { sheet: .Share }) }
             }
         }
     }
@@ -707,6 +722,79 @@ fn transcript_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app
 fn people(a: captions.app.App, n: u64) -> str { if n == 1 { a.t("1 person", "1 person") } else { a.t("$n people", "$n personer") } }
 
 const CODE: f32 = 208.0
+
+/// The two ways out: people's phones, and video. A dot shows what is on.
+fn ways(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let (phones, video) = (a.t("Phones", "Telefoner"), a.t("Video and OBS", "Video og OBS"))
+    v.row("ways", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        button(mut v, p, "phones", if a.share.on { "● $phones" } else { phones }, a.sheet is .Share, .Fill, .Open { sheet: .Share })
+        button(mut v, p, "video", if a.video.on { "● $video" } else { video }, a.sheet is .Video, .Fill, .Open { sheet: .Video })
+    }
+}
+
+fn video_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    let s = a.video
+    if !s.on {
+        label(mut v, p, "about", a.t("Puts what is said under the picture of a video stream or a big screen, through OBS, vMix or another program.", "Legger det som blir sagt, under bildet i en videosending eller på en storskjerm, gjennom OBS, vMix eller et annet program."), 19.0, false)
+        label(mut v, p, "stays", a.t("The programs get the text straight from this computer. Next time it starts by itself, until you stop it here.", "Programmene får teksten rett fra denne maskinen. Neste gang begynner det av seg selv, til du stopper det her."), SMALL, false)
+        button(mut v, p, "start", a.t("Start subtitles", "Begynn å tekste"), true, .Fill, .Video { on: true })
+        button(mut v, p, "close", a.t("Close", "Lukk"), false, .Fill, .Close)
+        return
+    }
+    rows(mut v, 480.0, v.height() - 268.0) { mut v =>
+        v.col("picture", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            label(mut v, p, "title", if s.watching == 0 { a.t("On the picture, for everybody", "På bildet, for alle") } else { a.t("● On the picture, for everybody", "● På bildet, for alle") }, 20.0, true)
+            label(mut v, p, "how", a.t("In OBS, press + under Sources and choose Browser. Paste the link as the URL, and set the width to 1920 and the height to 1080. If OBS was open before Church Captions, press Refresh there.", "I OBS: trykk + under Kilder og velg Nettleser. Lim inn lenken som URL, og sett bredden til 1920 og høyden til 1080. Var OBS åpent før Church Captions, må du oppdatere kilden der."), SMALL, false)
+            v.row("copy", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                button(mut v, p, "here", a.t("Copy the link", "Kopier lenken"), true, .Fill, .VideoCopy { what: .Here })
+                if !s.near.is_empty() { button(mut v, p, "near", a.t("For another computer", "Til en annen maskin"), false, .Fill, .VideoCopy { what: .Near }) }
+            }
+        }
+        v.col("closed", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            let up = s.obs.state is .Up && s.obs.streaming
+            label(mut v, p, "title", if up { a.t("● Closed captions, which viewers turn on", "● Teksting som seerne slår på selv") } else { a.t("Closed captions, which viewers turn on", "Teksting som seerne slår på selv") }, 20.0, true)
+            label(mut v, p, "state", match s.obs.state {
+                .Off => a.t("OBS puts them inside the stream, and services such as YouTube and Nimble can show them.", "OBS legger dem inn i selve sendingen, og tjenester som YouTube og Nimble kan vise dem.")
+                .Connecting => a.t("Connecting to OBS…", "Kobler til OBS…")
+                .Up => if up { a.t("OBS is streaming, and gets the captions.", "OBS sender, og får tekstingen.") } else { a.t("Connected to OBS. The captions go out when OBS starts streaming.", "Koblet til OBS. Tekstingen går ut når OBS begynner å sende.") }
+                .Lost => a.t("OBS does not answer. Open OBS, and check that its WebSocket server is turned on.", "OBS svarer ikke. Åpne OBS, og sjekk at WebSocket-tjeneren der er slått på.")
+                .Refused => a.t("OBS does not accept the password.", "OBS godtar ikke passordet.")
+                .Old => a.t("This OBS cannot take captions this way. It needs version 28 or newer.", "Denne utgaven av OBS kan ikke ta imot teksting slik. Den må være versjon 28 eller nyere.")
+            }, SMALL, false)
+            button(mut v, p, "ask", if s.obs.state is .Off { a.t("Connect to OBS…", "Koble til OBS…") } else { a.t("Change the connection…", "Endre tilkoblingen…") }, false, .Fill, .ObsAsk)
+        }
+        v.col("other", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            label(mut v, p, "title", a.t("For another program or website", "For et annet program eller nettsted"), 20.0, true)
+            label(mut v, p, "how", a.t("Each line as text as soon as it is ready (JSON as server-sent events). For whoever sets up the other program.", "Hver linje som tekst så snart den er klar (JSON som server-sent events). For den som setter opp det andre programmet."), SMALL, false)
+            button(mut v, p, "feed", a.t("Copy the address", "Kopier adressen"), false, .Fill, .VideoCopy { what: .Feed })
+        }
+    }
+    v.row("run", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        button(mut v, p, "pause", if a.paused() { a.t("Go on", "Fortsett") } else { "Pause" }, a.paused(), .Fill, .SharePause)
+        button(mut v, p, "stop", a.t("Stop subtitles", "Slutt å tekste"), false, .Fill, .Video { on: false })
+        button(mut v, p, "close", a.t("Done", "Ferdig"), true, .Fill, .Close)
+    }
+}
+
+fn obs_page(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
+    label(mut v, p, "about", a.t("In OBS, open Tools, WebSocket Server Settings, and turn the WebSocket server on. Press Show Connect Info, copy the password, and paste it here.", "I OBS: åpne Verktøy, WebSocket-tjenerinnstillinger, og slå på WebSocket-tjeneren. Trykk Vis tilkoblingsinfo, kopier passordet, og lim det inn her."), 19.0, false)
+    v.col("ask", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        v.key(.Enter, ui.Mods {}, .ObsSave)
+        label(mut v, p, "secret", a.t("Password", "Passord"), SMALL, true)
+        let first = field(p, mut v, a.obs_password)
+        v.field("password", a.t("Password from OBS", "Passord fra OBS"), a.obs_password, first, { move text => captions.app.Msg.ObsPassword { text: move text } })
+        label(mut v, p, "where", a.t("Address. Change it only if OBS runs on another computer.", "Adresse. Endre den bare hvis OBS er på en annen maskin."), SMALL, true)
+        let second = field(p, mut v, a.obs_place)
+        v.field("place", a.t("Address of OBS", "Adressen til OBS"), a.obs_place, second, { move text => captions.app.Msg.ObsPlace { text: move text } })
+    }
+    if a.obs_wrong { label(mut v, p, "wrong", a.t("That is not an address. It looks like localhost:4455 or 192.168.1.20:4455.", "Dette er ikke en adresse. Den ser ut som localhost:4455 eller 192.168.1.20:4455."), SMALL, true) }
+    label(mut v, p, "kept", a.t("The password stays on this computer.", "Passordet blir på denne maskinen."), SMALL, false)
+    v.row("ends", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        button(mut v, p, "back", a.t("Back", "Tilbake"), false, .Fill, .ObsAsk)
+        if !a.settings.obs.is_empty() { button(mut v, p, "off", a.t("Turn off", "Slå av"), false, .Fill, .ObsOff) }
+        button(mut v, p, "use", a.t("Connect", "Koble til"), true, .Fill, .ObsSave)
+    }
+}
 
 fn share_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>) {
     let s = a.share
@@ -751,7 +839,7 @@ fn share_sheet(a: captions.app.App, p: Palette, mut v: ui.View<captions.app.Msg>
     let link = s.best()
     let online = !s.link().is_empty()
     let backup = online && !s.church.is_empty()
-    rows(mut v, if backup { 450.0 } else { 340.0 }, v.height() - 200.0) { mut v =>
+    rows(mut v, if backup { 450.0 } else { 340.0 }, v.height() - 268.0) { mut v =>
         v.row("top", ui.Box { h: .Hug, gap: 20.0, align: .Start }) { mut v =>
             if !a.code.is_none() && a.code_of == link {
                 v.image("qr", ui.Size { w: CODE, h: CODE }, a.code)

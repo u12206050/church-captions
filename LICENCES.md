@@ -1,4 +1,6 @@
-# Licences
+# Licences of the parts made by others
+
+Church Captions itself has its own licence: see [LICENSE.md](LICENSE.md). The parts below keep theirs.
 
 | Part | Licence |
 |---|---|
@@ -16,9 +18,7 @@
 - **Berean Standard Bible** and **World English Bible**: public domain.
 - **King James Version**: public domain in most of the world. In the United Kingdom it is under Crown
   letters patent, and printing or importing printed copies there needs permission.
-- **Bibelen 1930** (Det Norske Bibelselskap), from [bcc-code/bible-server](https://github.com/bcc-code/bible-server),
-  whose code is MIT. [find.bible](https://find.bible/bibles/NORNBS/) lists the text as public domain. That has not been
-  confirmed with Det Norske Bibelselskap, so ask them before giving the app to others.
+- **Bibelen 1930** (Det Norske Bibelselskap) is not in this repository. Ask them before giving it to others.
 - English texts from [eBible.org](https://ebible.org).
 - **New King James Version** is not included. It is © Thomas Nelson (HarperCollins), and putting the
   whole text in an app needs their permission: https://www.harpercollinschristian.com/permissions/
