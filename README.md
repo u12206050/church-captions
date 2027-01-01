@@ -257,8 +257,7 @@ instead.
 
 ## Add the NKJV or another Bible
 
-The KJV, BSB and WEB are included. The Norwegian Bible of 1930 is not in this repository, because nobody has confirmed that it may be
-copied. To use it, save it as `NB1930.txt`. The NKJV is under copyright, so it is not included either. If you have a licensed
+The KJV, BSB and WEB are included, and the Norwegian Bible of 1930. The NKJV is under copyright, so it is not. If you have a licensed
 copy, save it as plain text named `NKJV.txt`, one verse to a line:
 
 ```
