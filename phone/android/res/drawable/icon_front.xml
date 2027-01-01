@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- CC, the sign for captions, above a line of text: the same drawing as assets/icon.svg. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.06328" android:scaleY="0.06328" android:translateX="21.600" android:translateY="21.600">
+        <path android:fillColor="#0B2450" android:strokeColor="#0B2450" android:strokeWidth="60" android:strokeLineJoin="round" android:pathData="M443.3 567.6A176.0 176.0 0 1 1 443.3 276.4L405.0 316.1A122.0 122.0 0 1 0 405.0 527.9Z" />
+        <path android:fillColor="#0B2450" android:strokeColor="#0B2450" android:strokeWidth="60" android:strokeLineJoin="round" android:pathData="M841.3 567.6A176.0 176.0 0 1 1 841.3 276.4L803.0 316.1A122.0 122.0 0 1 0 803.0 527.9Z" />
+        <path android:fillColor="#0B2450" android:strokeColor="#0B2450" android:strokeWidth="60" android:strokeLineJoin="round" android:pathData="M168.5 724.0H544.4V778.0H168.5Z" />
+        <path android:fillColor="#0B2450" android:strokeColor="#0B2450" android:strokeWidth="60" android:strokeLineJoin="round" android:pathData="M670.4 724.0H855.5V778.0H670.4Z" />
+    </group>
+</vector>

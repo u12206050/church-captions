@@ -1,0 +1,4 @@
+dist/
+.DS_Store
+phone/ios/build/
+phone/ios/*.xcodeproj/

@@ -1,0 +1,59 @@
+name: ChurchCaptions
+options:
+  bundleIdPrefix: org.churchcaptions
+  deploymentTarget: { iOS: "18.0" }
+settings:
+  SWIFT_VERSION: "5.0"
+  MARKETING_VERSION: "0.1.0"
+  CURRENT_PROJECT_VERSION: "1"
+  ARCHS: arm64
+  ENABLE_USER_SCRIPT_SANDBOXING: NO
+  # The core's library holds desktop window code that nothing here uses. It is left
+  # out, but the linker asks for what it calls before it finds that out.
+  DEAD_CODE_STRIPPING: YES
+  OTHER_LDFLAGS: ["-Wl,-U,_blood_ui_a11y_update", "-Wl,-U,_blood_ui_font_metrics", "-Wl,-U,_blood_ui_gpu_fence", "-Wl,-U,_blood_ui_measure_text", "-Wl,-U,_blood_ui_present_frame", "-Wl,-U,_blood_ui_set_ime_cursor", "-Wl,-U,_blood_ui_set_overlay_hits", "-Wl,-U,_blood_ui_toggle_fullscreen"]
+  ENABLE_DEBUG_DYLIB: NO
+  ENABLE_TESTABILITY: NO
+targets:
+  ChurchCaptions:
+    type: application
+    platform: iOS
+    sources: [Sources, { path: ../../assets/AppIcon.icon, type: file, buildPhase: resources }, { path: nb.lproj/InfoPlist.strings }]
+    dependencies:
+      - framework: build/TranscribeCpp.xcframework
+        embed: true
+        link: false
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.churchcaptions
+      PRODUCT_NAME: ChurchCaptions
+      TARGETED_DEVICE_FAMILY: "1,2"
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      SWIFT_OBJC_BRIDGING_HEADER: ../../native/phone.h
+      CODE_SIGN_STYLE: Automatic
+      "OTHER_LDFLAGS[sdk=iphoneos*]": ["$(inherited)", "$(SRCROOT)/build/libcaptions-ios.a"]
+      "OTHER_LDFLAGS[sdk=iphonesimulator*]": ["$(inherited)", "$(SRCROOT)/build/libcaptions-sim.a"]
+    postBuildScripts:
+      - name: Bibles and licences
+        basedOnDependencyAnalysis: false
+        script: |
+          to="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          mkdir -p "$to/bibles"
+          cp "$SRCROOT"/../../assets/bibles/*.txt "$to/bibles/"
+          cp "$SRCROOT/../../LICENCES.md" "$to/"
+          cat "$SRCROOT"/build/LICENSE* > "$to/LICENCE-engine.txt"
+      - name: No window code
+        basedOnDependencyAnalysis: false
+        script: |
+          if nm -u "$TARGET_BUILD_DIR/$EXECUTABLE_PATH" | grep blood_ui; then echo "error: the app would quit at once: it asks for the window code above" >&2; exit 1; fi
+    info:
+      path: build/Info.plist
+      properties:
+        CFBundleDisplayName: Church Captions
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIBackgroundModes: [audio]
+        NSMicrophoneUsageDescription: Church Captions listens to write down what is said. Nothing it hears leaves this device.
+        ITSAppUsesNonExemptEncryption: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
