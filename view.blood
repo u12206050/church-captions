@@ -52,8 +52,9 @@ fn para(p: Palette, size: f32, bold: bool) -> ui.Style {
     }
 }
 
-/// Room around a label of `size` that centres it in a target `TAP` high.
-fn snug(x: f32, size: f32) -> ui.Insets { ui.Insets.xy(x, (TAP - size * 1.2) / 2.0) }
+/// Room around a label of `size` that centres it in a target `TAP` high. Windows' letters need 1.33 times
+/// their size; with less room the tails of g, p and y are cut off.
+fn snug(x: f32, size: f32) -> ui.Insets { ui.Insets.xy(x, (TAP - size * 1.4) / 2.0) }
 
 /// Below this width verses go under the text.
 const NARROW: f32 = 900.0

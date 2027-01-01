@@ -25,7 +25,7 @@ jobs:
         shell: pwsh
         run: |
           blood --version; clang --version | Select-Object -First 1
-          blood check; Get-Date -Format T; blood test --slowest 10; $code = $LASTEXITCODE; Get-Date -Format T
+          blood check; Get-Date -Format T; blood test --timeout 120 --slowest 10; $code = $LASTEXITCODE; Get-Date -Format T
           exit $code
   build:
     runs-on: windows-2025
@@ -70,6 +70,9 @@ jobs:
           '== speech, no window'
           $t = Measure-Command { $p = Start-Process $env:APP -ArgumentList '--headless-render', "$env:OUT\speech\a.png", '--frames', '2600', '--settings', "$env:OUT\speech\s.txt", '--play', $env:WAV -PassThru -Wait -RedirectStandardOutput out\speech\out.txt -RedirectStandardError out\speech\err.txt }
           "exit $($p.ExitCode) after $([math]::Round($t.TotalSeconds)) s"; Get-Content out\speech\*.txt
+          '== the Norwegian speech model, with English sound: only that it loads and writes something'
+          New-Item -ItemType Directory -Force out\norsk | Out-Null; "spoken no`nshown no`n" | Set-Content -NoNewline out\norsk\s.txt
+          $p = Start-Process $env:APP -ArgumentList '--headless-render', "$env:OUT\norsk\a.png", '--frames', '2200', '--settings', "$env:OUT\norsk\s.txt", '--play', $env:WAV -PassThru -Wait; "exit $($p.ExitCode)"
           '== a real window'; pwsh -File windows-test\window.ps1
           '== sharing, the app ends by itself'; node windows-test\share.mjs ok
           '== sharing, the app crashes'; node windows-test\share.mjs crash
