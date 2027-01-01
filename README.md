@@ -8,7 +8,9 @@ leaves the device. On a computer it can also share the text with people's own ph
 **Licence:** free to test for less than 32 days, then [US$100, paid once](LICENSE.md). This is not open source.
 
 **State:** runs on an Apple silicon Mac and on an iPhone (tried on an iPhone 16 Plus with iOS 27). The
-Android app has been tested on virtual phones with Android 10 and 15, not yet on a real one. The Windows code compiles, but no Windows program has been built or run yet.
+Android app has been tested on virtual phones with Android 10 and 15, not yet on a real one. The Windows
+app is built and tried on GitHub's Windows Server 2025, with recorded sound and without a graphics card: not yet with a
+microphone, the computer's own sound, or an ordinary Windows 10 or 11 computer.
 
 ## Build it
 
@@ -172,8 +174,8 @@ Good to know:
 
 **Tried:** the whole chain on one Mac, with 500 made-up readers on the Wi-Fi server, a cut connection and a hidden
 window. A real quick tunnel, for about a minute with a few readers, and on one real phone. Not yet tried: many
-readers through a tunnel, a whole service through one, the relay on the internet, a real sound desk, and
-Windows, where the code only has been compiled.
+readers through a tunnel, a whole service through one, the relay on the internet, and a real sound desk.
+On Windows, sharing was tried with a stand-in for the tunnel, also when the app crashes, but not with a real link.
 
 ## Subtitles for OBS and other video programs
 
@@ -215,7 +217,7 @@ Good to know:
   app knows the voices, and on video it cannot be taken back.
 
 **Tried:** the page in Chrome, and the closed captions with a stand-in for OBS made from its documentation. Not yet
-tried: OBS itself, Nimble, YouTube, and Windows.
+tried: OBS itself, Nimble and YouTube. On Windows only the page and its feed were tried.
 
 ## Calmer text
 
