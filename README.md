@@ -27,8 +27,16 @@ For Norwegian speech, run `scripts/mac.sh norwegian` (about 600 MB) or `scripts/
 after it.
 
 The app has everything inside: the speech models on your Mac and Cloudflare's program for sharing. To use it on
-another Mac, copy the app there. It is not signed by an Apple developer, so the first time, macOS asks you to
+another Mac, copy the app there. It is signed for your own Mac only, so the first time, macOS asks you to
 allow it under System Settings, Privacy & Security.
+
+To sign it for other people's Macs, have a "Developer ID Application" certificate from Apple in your keychain and run
+
+```bash
+SIGN_AS="Developer ID Application" scripts/mac.sh both
+```
+
+macOS still asks the same question until Apple has checked the signed app ("notarizing").
 
 **Windows** (10 or 11, 64-bit): install Blood 0.0.28, LLVM, and Visual Studio Build Tools with the C++
 desktop workload. From the "x64 Native Tools" prompt:
@@ -301,6 +309,8 @@ and `relay/` holds the relay with its own checks.
 `assets/subtitles.html` is the page for the picture. `native/` holds the small C layer for sound and the speech engine. `phone.blood` runs the same
 core on phones: text commands in, a JSON picture of the screen out. The screens themselves are in
 `phone/android` (Java) and `phone/ios` (SwiftUI).
+The icon is drawn in `assets/icon.svg`. The `icon` and `AppIcon` files beside it, and the one for Android in
+`phone/android/res/drawable`, are made from it.
 
 `--play talk.wav` plays a recording into the app at normal speed, `--example` shows a sample service,
 and `--cpu` keeps the speech engine off the graphics chip. `--share` starts sharing at once, and
