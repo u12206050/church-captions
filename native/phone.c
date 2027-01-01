@@ -130,4 +130,12 @@ size_t cc_exe_dir(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
 size_t cc_data_dir(uint8_t *out, size_t cap) { return cc_phone_dir(3, out, cap); }
 size_t cc_documents_dir(uint8_t *out, size_t cap) { return cc_phone_dir(3, out, cap); }
 #endif
+#else
+// There is no phone app for Windows, but its linker wants every function that phone.blood names.
+int64_t cc_phone_next(uint8_t *out, size_t cap) { (void)out; (void)cap; return -1; }
+void cc_phone_publish(const uint8_t *state, size_t len) { (void)state; (void)len; }
+void cc_phone_level(float level) { (void)level; }
+size_t cc_phone_dir(int32_t which, uint8_t *out, size_t cap) { (void)which; (void)out; (void)cap; return 0; }
+size_t cc_phone_language(int32_t which, uint8_t *out, size_t cap) { (void)which; (void)out; (void)cap; return 0; }
+int32_t cc_phone_force_cpu(void) { return 0; }
 #endif
