@@ -3,6 +3,30 @@ on: { push: {}, workflow_dispatch: {} }
 permissions: { contents: read }
 concurrency: { group: windows, cancel-in-progress: true }
 jobs:
+  tests:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env: { BLOOD_VERSION: 0.0.28, BLOOD_SHA: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION -InstallRoot C:\Blood -NoPathUpdate
+          "C:\Blood\bin" >> $env:GITHUB_PATH
+      - name: Microsoft's tools
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          for %%v in (INCLUDE LIB LIBPATH VCToolsInstallDir VCToolsRedistDir WindowsSdkDir WindowsSDKVersion UniversalCRTSdkDir UCRTVersion) do call echo %%v=%%%%v%%>> %GITHUB_ENV%
+          echo %VCToolsInstallDir%bin\Hostx64\x64>> %GITHUB_PATH%
+      - name: Tests
+        shell: pwsh
+        run: |
+          blood --version; clang --version | Select-Object -First 1
+          blood check; Get-Date -Format T; blood test --slowest 10; $code = $LASTEXITCODE; Get-Date -Format T
+          exit $code
   build:
     runs-on: windows-2025
     timeout-minutes: 30
@@ -27,13 +51,6 @@ jobs:
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
           for %%v in (INCLUDE LIB LIBPATH VCToolsInstallDir VCToolsRedistDir WindowsSdkDir WindowsSDKVersion UniversalCRTSdkDir UCRTVersion) do call echo %%v=%%%%v%%>> %GITHUB_ENV%
           echo %VCToolsInstallDir%bin\Hostx64\x64>> %GITHUB_PATH%
-      - name: Tests
-        shell: pwsh
-        run: |
-          blood --version; clang --version | Select-Object -First 1
-          blood check; blood test
-          exit $LASTEXITCODE
-        continue-on-error: true
       - name: Build
         shell: powershell
         run: |
